@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Condenser</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-logo" viewBox="0 0 24 24"><path d="M3 3.5h18M3 20.5h18M12 6.5v4.5M9 8.5l3 3 3-3M12 17.5V13M9 15.5l3-3 3 3"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-open" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v1M3 7v10a2 2 0 0 0 2 2h12.5l3.5-8H7.5L5 17"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V3M7.5 7.5 12 3l4.5 4.5M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-press" viewBox="0 0 24 24"><path d="M12 4v9M7.5 8.5 12 13l4.5-4.5M4 19h16"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.5 3 8.2 7 10 4-1.8 7-5.5 7-10V6z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-video" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/></symbol>
+  <symbol id="i-audio" viewBox="0 0 24 24"><path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.75"/><path d="m21 16-5-5-9 9"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></symbol>
+  <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.2" r=".6"/></symbol>
+  <symbol id="i-bt" viewBox="0 0 24 24"><path d="m7 7 10 10-5 4V3l5 4L7 17"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 9.5a4.25 4.25 0 0 1-.5 8.5z"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
+</svg>
+
+<div class="app">
+  <!-- settings strip: every setting in view, nothing in menus -->
+  <header class="strip" aria-label="Settings">
+    <div class="brand"><svg class="i"><use href="#i-logo"/></svg><span>CONDENSER</span></div>
+    <div class="rows">
+      <div class="row">
+        <div class="grp target">
+          <label class="label" for="target">Target size</label>
+          <div class="target-line">
+            <div class="target-box" id="targetBox">
+              <input id="target" inputmode="decimal" placeholder="Off" autocomplete="off" spellcheck="false" title="Videos and photos are pressed to land just under this. Off uses Pressure instead.">
+              <span>MB</span>
+            </div>
+            <div class="chips" role="group" aria-label="Common upload limits">
+              <button class="chip" data-mb="10">10</button>
+              <button class="chip" data-mb="25">25</button>
+              <button class="chip" data-mb="50">50</button>
+              <button class="chip" data-mb="100">100</button>
+              <button class="chip" data-mb="500">500</button>
+              <button class="chip" data-mb="">Off</button>
+            </div>
+          </div>
+        </div>
+        <div class="grp">
+          <span class="label" id="pressureLabel">Pressure</span>
+          <div class="seg three" role="radiogroup" aria-labelledby="pressureLabel" id="level">
+            <button role="radio" data-v="Light" title="Best quality, smaller savings">Light</button>
+            <button role="radio" data-v="Balanced" title="Good quality, big savings">Balanced</button>
+            <button role="radio" data-v="Maximum" title="Smallest files, some visible quality loss">Max</button>
+          </div>
+        </div>
+        <div class="grp">
+          <span class="label" id="speedLabel">Speed</span>
+          <div class="seg two" role="radiogroup" aria-labelledby="speedLabel" id="speed">
+            <button role="radio" data-v="instant">Instant</button>
+            <button role="radio" data-v="best">Best quality</button>
+          </div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="grp">
+          <label class="label" for="codec">Video</label>
+          <div class="select">
+            <select id="codec">
+              <option value="libx264">H.264 · plays everywhere</option>
+              <option value="libx265">H.265 · ~40% smaller</option>
+            </select>
+            <svg class="i"><use href="#i-down"/></svg>
+          </div>
+        </div>
+        <div class="grp">
+          <label class="label" for="res">Resolution</label>
+          <div class="select">
+            <select id="res">
+              <option value="auto">Auto · fit the target</option>
+              <option value="">Keep original</option>
+              <option value="1440">1440p</option>
+              <option value="1080">1080p</option>
+              <option value="720">720p</option>
+              <option value="480">480p</option>
+            </select>
+            <svg class="i"><use href="#i-down"/></svg>
+          </div>
+        </div>
+        <div class="grp">
+          <label class="label" for="imgfmt">Photos</label>
+          <div class="select">
+            <select id="imgfmt">
+              <option value="auto">Auto · JPEG or PNG</option>
+              <option value="webp">WebP · ~30% smaller</option>
+              <option value="avif">AVIF · ~50% smaller</option>
+            </select>
+            <svg class="i"><use href="#i-down"/></svg>
+          </div>
+        </div>
+        <div class="grp">
+          <span class="label">Frame rate</span>
+          <label class="switch"><input type="checkbox" id="fps"><span class="track"></span>Cap at 30 fps</label>
+        </div>
+        <div class="grp grow">
+          <span class="label">Save to</span>
+          <div class="pathrow">
+            <button class="pathbtn" id="outdir" title="Choose where condensed files go"><span>Next to originals</span></button>
+            <button class="iconbtn" id="outreset" title="Save next to originals" aria-label="Save next to originals" hidden><svg class="i"><use href="#i-x"/></svg></button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- the floor: waiting -> press -> done -->
+  <main class="floor">
+    <section class="col waiting" aria-labelledby="waitHead">
+      <div class="colhead"><span class="label" id="waitHead">Waiting</span><span class="colsum" id="waitSum"></span></div>
+      <ul class="items" id="waitList"></ul>
+      <div class="empty" id="waitEmpty">
+        <strong>Drop files on the belt</strong>
+        <span>Videos, photos, audio or anything else, up to <span class="nowrap"><span id="maxmb">5,000</span> MB</span> each</span>
+        <button class="btn" id="emptyAdd"><svg class="i"><use href="#i-plus"/></svg>Add files</button>
+      </div>
+    </section>
+
+    <section class="col presscol" aria-label="Press">
+      <div class="machine" id="machine">
+        <div class="crosshead steel"></div>
+        <div class="post l steel-v"></div>
+        <div class="post r steel-v"></div>
+        <div class="chamber" id="chamber">
+          <div class="rod" id="rod"></div>
+          <div class="targetline" id="targetLine" hidden><span id="targetLabel"></span></div>
+          <div class="slab" id="slab"><div class="slab-label"><svg class="i"><use id="slabIcon" href="#i-video"/></svg><span id="slabText"></span></div></div>
+          <div class="ridetag" id="rideTag" hidden><svg class="i"><use id="rideIcon" href="#i-video"/></svg><span id="rideText"></span></div>
+          <div class="plate top steel" id="plateTop"></div>
+          <div class="plate bottom steel"></div>
+        </div>
+        <div class="base steel"></div>
+      </div>
+      <div class="readrow" aria-live="polite">
+        <div class="readmeta"><b id="capName"></b><span id="capSub"></span></div>
+        <div class="readout" id="readout">—</div>
+      </div>
+      <div class="overall" id="overall"><i></i></div>
+    </section>
+
+    <section class="col done" aria-labelledby="doneHead">
+      <div class="colhead"><span class="label" id="doneHead">Done</span><span class="colsum" id="doneSum"></span></div>
+      <ul class="items" id="doneList"></ul>
+      <div class="empty quiet" id="doneEmpty">Pressed files land here.<br>Double-click one to open its folder.</div>
+    </section>
+  </main>
+
+  <div class="belt" id="belt" aria-hidden="true"><i></i></div>
+
+  <footer class="foot">
+    <div class="summary" id="summary">No files loaded</div>
+    <span class="safe"><svg class="i"><use href="#i-shield"/></svg>Originals are never touched</span>
+    <button class="btn" id="add" title="Add files (Ctrl+O)" aria-label="Add files"><svg class="i"><use href="#i-plus"/></svg><span class="lbl">Add files</span></button>
+    <button class="btn" id="addFolder" title="Add folder" aria-label="Add folder"><svg class="i"><use href="#i-folder"/></svg><span class="lbl">Add folder</span></button>
+    <button class="btn" id="share" title="Share" aria-label="Share"><svg class="i"><use href="#i-share"/></svg><span class="lbl">Share</span></button>
+    <button class="btn" id="clear">Clear</button>
+    <button class="press-btn" id="go"><svg class="i"><use href="#i-press"/></svg><span>PRESS</span></button>
+  </footer>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-label="Share" aria-hidden="true" tabindex="-1">
+  <header>
+    <h2>SHARE</h2>
+    <button class="iconbtn" id="drawerClose" aria-label="Close share"><svg class="i"><use href="#i-x"/></svg></button>
+  </header>
+  <div class="body">
+    <section>
+      <h3>Files to send</h3>
+      <div class="sendlist" id="sendList"></div>
+      <button class="btn small" id="sendAdd" style="margin-top:8px"><svg class="i"><use href="#i-plus"/></svg>Add files</button>
+    </section>
+
+    <section>
+      <h3>Wi-Fi · phones and computers on this network</h3>
+      <button class="btn yellow wide" id="wifiToggle"><svg class="i"><use href="#i-wifi"/></svg><span>Start Wi-Fi sharing</span></button>
+      <div class="wifi">
+        <div class="qr off" id="qr">Start sharing to get a QR code</div>
+        <div>
+          <div><span class="status-dot" id="wifiDot"></span><span id="wifiState">Off</span></div>
+          <p class="hint" style="margin-top:6px">Scan the code or open the link on the same Wi-Fi. They can download these files and send files back. <span id="netHint">If Windows asks about network access, click Allow.</span></p>
+          <div class="linkbox"><input id="link" readonly placeholder="Link appears here" aria-label="Share link"><button class="iconbtn" id="copyLink" aria-label="Copy link" title="Copy link"><svg class="i"><use href="#i-copy"/></svg></button></div>
+        </div>
+      </div>
+      <div class="recv">
+        <code id="recvDir" title=""></code>
+        <button class="btn small" id="recvOpen">Open</button>
+        <button class="btn small" id="recvChange">Change</button>
+      </div>
+      <label class="switch" style="margin-top:10px"><input type="checkbox" id="autoAdd"><span class="track"></span>Put received files on the belt</label>
+    </section>
+
+    <section>
+      <h3>Activity</h3>
+      <div class="log" id="log"><div class="none">Nothing yet</div></div>
+    </section>
+
+    <section>
+      <h3>Other ways</h3>
+      <div class="others">
+        <button class="btn" id="bt"><svg class="i"><use href="#i-bt"/></svg>Bluetooth</button>
+        <button class="btn" id="gdrive"><svg class="i"><use href="#i-cloud"/></svg><span>Google Drive</span></button>
+      </div>
+      <p class="hint" id="otherHint" style="margin-top:10px"></p>
+    </section>
+  </div>
+</aside>
+
+<div class="toast" id="toast" role="status"></div>
+<div class="dropveil" id="dropveil"><div id="dropText">Drop to load the belt</div></div>
+<script src="app.js"></script>
+</body>
+</html>
