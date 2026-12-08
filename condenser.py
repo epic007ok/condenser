@@ -87,6 +87,13 @@ LEVELS = {
     "Maximum":  dict(x264=30, x265=32, hwq=31, audio=128, music=128, jpg=68, webp=68, avif=46, ffq=7, img_long=2560),
 }
 SPEEDS = ("instant", "best")
+UNITS = {"KB": 1 / 1024, "MB": 1, "GB": 1024}   # target size units, as MB
+PREF_DEFAULTS = {
+    "sound": True, "volume": 70, "accent": "yellow", "ui_scale": 100, "motion": "full",
+    "tips": True, "tip_delay": 600, "suffix": "_condensed", "open_when_done": False,
+    "thumbs": True, "confirm_clear": True, "auto_update": True, "guide_done": False,
+}
+ACCENTS = ("yellow", "orange", "lime", "cyan", "pink")
 IMG_FORMATS = ("auto", "webp", "avif")
 LEVEL_HELP = {
     "Light": "Best quality, smaller savings",
@@ -248,6 +255,7 @@ class Engine:
         self._encoders = None
         self._gpu = None
         self._gpu_lock = threading.Lock()
+        self.suffix = "_condensed"
 
     # -- ffmpeg plumbing
 
@@ -421,7 +429,8 @@ class Engine:
             except OSError:
                 pass
 
-    def out_path(self, job, opts, ext, suffix="_condensed", keep_ext=False):
+    def out_path(self, job, opts, ext, suffix=None, keep_ext=False):
+        suffix = self.suffix if suffix is None else suffix
         folder = opts.out_dir or os.path.dirname(job.path)
         name = os.path.basename(job.path)
         base = name if keep_ext else os.path.splitext(name)[0] + suffix
@@ -505,7 +514,7 @@ class Engine:
             audio, a_kbps = self._audio_plan(auds, a_want)
             v_kbps = int(total_kbps - a_kbps)
             if v_kbps < 80:
-                raise RuntimeError(f"{opts.target_mb:g} MB is too small for a {fmt_dur(duration)} video")
+                raise RuntimeError(f"{fmt_size(opts.target_mb * MB)} is too small for a {fmt_dur(duration)} video")
         else:
             audio, a_kbps = self._audio_plan(auds, lvl["audio"])
 
@@ -612,11 +621,18 @@ class Engine:
             encode(codec, v_kbps)
 
         # single-pass encoders can land a little high: tighten and redo
-        for _ in range(2):
+        budget = v_kbps
+        for attempt in range(4):
             size = os.path.getsize(out)
-            if not target or size <= target:
+            if not target or size <= target or self.cancel_event.is_set():
                 break
-            v_kbps = int(v_kbps * target / size * 0.96)
+            if attempt == 2:
+                if codec == cpu_codec:
+                    break
+                # graphics chips have a bitrate floor they won't go under: let the CPU finish it
+                codec, v_kbps = cpu_codec, int(budget * 0.97)
+            else:
+                v_kbps = int(v_kbps * target / size * 0.96)
             if v_kbps < 80:
                 break
             encode(codec, v_kbps, span=(0.92, 1.0))
@@ -764,7 +780,7 @@ class Engine:
                 img = img.resize((max(16, round(img.width * k)), max(16, round(img.height * k))), Image.LANCZOS)
                 report(0.6, None)
             if data is None:
-                raise RuntimeError(f"Couldn't get this image under {opts.target_mb:g} MB")
+                raise RuntimeError(f"Couldn't get this image under {fmt_size(opts.target_mb * MB)}")
         report(0.95, None)
         out = self.out_path(job, opts, ext)
         with open(out, "wb") as f:
@@ -826,69 +842,107 @@ class Engine:
 
 
 # ------------------------------------------------------------------ sharing --
+#
+# Share by code: the sender gets a 6-digit code. Another Condenser finds the
+# sender on the local network from that code alone (UDP broadcast, then a quick
+# scan of the subnet), and phones get a web page with a thumbnail and a download
+# button for every file. Everything stays on the local network.
 
-SHARE_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Condenser - __HOST__</title>
+SHARE_HTTP_PORTS = (8765, 8766, 8767, 8780)
+DISCOVERY_PORT = 8764
+CODE_LEN = 6
+
+_PAGE_HEAD = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark"><title>__TITLE__</title>
 <style>
-:root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--text:#1d2129;--muted:#6b7280;--line:#e5e7eb;--accent:#2563eb}
-@media (prefers-color-scheme:dark){:root{--bg:#111318;--card:#1b1e25;--text:#e8eaed;--muted:#9aa0a6;--line:#2b2f38}}
+:root{--bg:#16181a;--panel:#212428;--field:#2b2f34;--rule:#33373d;--text:#f1efe8;--muted:#a3a7ad;--yellow:#ffc400;--ink:#17191b}
 *{box-sizing:border-box}
-body{margin:0;font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text)}
-main{max-width:640px;margin:0 auto;padding:20px 16px 40px}
-h1{font-size:20px;margin:4px 0 16px}
-h2{font-size:15px;margin:0 0 6px;color:var(--muted);font-weight:600}
-section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:16px}
-.row{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line)}
-.row:first-child{border-top:0}
-.name{flex:1;min-width:0;overflow-wrap:anywhere}
-.size{color:var(--muted);font-size:14px;white-space:nowrap}
-.btn{display:inline-block;background:var(--accent);color:#fff;text-decoration:none;border-radius:8px;padding:8px 14px;font-weight:600;font-size:15px;cursor:pointer;white-space:nowrap}
-.empty{color:var(--muted);margin:6px 0}
-progress{width:100%;height:6px;margin:4px 0}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
+main{max-width:860px;margin:0 auto;padding:max(18px,env(safe-area-inset-top)) 16px 48px}
+.brand{display:flex;align-items:center;gap:10px;font:800 15px/1 "DIN Alternate","Bahnschrift",system-ui,sans-serif;letter-spacing:.18em;color:var(--yellow);margin:2px 0 18px}
+h1{font:800 26px/1.15 "DIN Alternate","Bahnschrift",system-ui,sans-serif;margin:0 0 4px}
+.sub{color:var(--muted);margin:0 0 18px;font-size:15px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;border:0;border-radius:10px;padding:0 16px;
+ background:var(--yellow);color:var(--ink);font:700 16px system-ui,-apple-system,sans-serif;text-decoration:none;cursor:pointer;white-space:nowrap}
+.btn.ghost{background:var(--field);color:var(--text)}
+.btn:active{transform:translateY(1px)}
+</style></head><body><main><div class="brand">CONDENSER</div>
+"""
+
+CODE_PAGE = _PAGE_HEAD.replace("__TITLE__", "Condenser · enter code") + """
+<h1>Enter the share code</h1>
+<p class="sub">It's the 6-digit code showing on __HOST__.</p>
+<form id="f" autocomplete="off">
+<input id="code" inputmode="numeric" pattern="[0-9 ]*" maxlength="7" placeholder="000 000" aria-label="Share code" autofocus
+ style="width:100%;max-width:340px;font:800 40px/1 'DIN Alternate','Bahnschrift',system-ui,sans-serif;letter-spacing:.12em;text-align:center;
+ background:var(--panel);color:var(--text);border:2px solid var(--rule);border-radius:12px;padding:14px 10px;outline:none">
+<p id="msg" class="sub" style="min-height:22px;margin:10px 0"></p>
+<button class="btn" style="width:100%;max-width:340px">Show the files</button>
+</form>
+<script>
+const f=document.getElementById("f"),c=document.getElementById("code"),m=document.getElementById("msg");
+c.addEventListener("input",()=>{const d=c.value.replace(/\\D/g,"").slice(0,6);c.value=d.length>3?d.slice(0,3)+" "+d.slice(3):d;c.style.borderColor="var(--rule)";m.textContent="";if(d.length===6)go()});
+f.addEventListener("submit",e=>{e.preventDefault();go()});
+async function go(){const d=c.value.replace(/\\D/g,"");if(d.length!==6){m.textContent="The code has 6 digits.";return}
+ m.textContent="Checking\\u2026";
+ try{const r=await fetch("/c/"+d+"/ping",{cache:"no-store"});
+  if(r.ok){location.href="/c/"+d+"/";return}
+  m.textContent=r.status===429?"Too many wrong tries. Wait a few minutes.":"That code doesn't match. Check it and try again.";c.style.borderColor="#e0563b"}
+ catch(e){m.textContent="Lost the connection to __HOST__."}}
+</script></main></body></html>"""
+
+FILES_PAGE = _PAGE_HEAD.replace("__TITLE__", "Files from __HOST__") + """
+<style>
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px}
+.card{background:var(--panel);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+.pic{aspect-ratio:4/3;background:var(--field) center/cover no-repeat;position:relative;display:grid;place-items:center;color:var(--muted);font:700 13px system-ui;letter-spacing:.12em;text-decoration:none}
+.pic .tag{position:absolute;left:8px;bottom:8px;background:rgba(0,0,0,.62);color:#fff;border-radius:6px;padding:3px 7px;font:700 11px system-ui;letter-spacing:.08em}
+.meta{padding:10px 12px 12px;display:flex;flex-direction:column;gap:8px;flex:1}
+.nm{font-weight:650;font-size:14px;overflow-wrap:anywhere;line-height:1.3}
+.sz{color:var(--muted);font-size:13px;margin-top:-4px}
+.meta .btn{margin-top:auto;min-height:40px;font-size:15px}
+.empty{color:var(--muted);background:var(--panel);border-radius:12px;padding:22px 16px}
+section.up{margin-top:28px;background:var(--panel);border-radius:12px;padding:16px}
+section.up h2{font-size:16px;margin:0 0 4px}
 input[type=file]{display:none}
-.up{padding:10px 0 2px;border-top:1px solid var(--line);margin-top:10px}
-</style></head><body><main>
+.u{margin-top:12px;font-size:14px}.u progress{width:100%;height:6px;accent-color:var(--yellow)}
+.u .s{color:var(--muted);font-size:13px}
+</style>
 <h1>Files from __HOST__</h1>
-<section><h2>Download</h2><div id="files"><p class="empty">Loading&hellip;</p></div></section>
-<section><h2>Send files to this computer</h2>
-<p class="empty">Up to __MAXMB__ MB each.</p>
-<label class="btn">Choose files<input id="pick" type="file" multiple></label>
-<div id="ups"></div></section>
-</main><script>
+<p class="sub" id="count">Loading&hellip;</p>
+<div class="grid" id="grid"></div>
+<section class="up"><h2>Send files back</h2><p class="sub" style="margin:0 0 12px">They go to __HOST__'s Received folder. Up to __MAXMB__ MB each.</p>
+<label class="btn ghost">Choose files<input id="pick" type="file" multiple></label><div id="ups"></div></section>
+<script>
 const fmt=n=>{const u=["B","KB","MB","GB"];let i=0;while(n>=1024&&i<3){n/=1024;i++}return (i?n.toFixed(1):n)+" "+u[i]};
+const E=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
 let last="";
 async function load(){
-  try{
-    const r=await fetch("list",{cache:"no-store"}); if(!r.ok) return;
-    const txt=await r.text(); if(txt===last) return; last=txt;
-    const files=JSON.parse(txt), box=document.getElementById("files"); box.replaceChildren();
-    if(!files.length){const p=document.createElement("p");p.className="empty";p.textContent="Nothing shared right now.";box.append(p);return}
-    for(const f of files){
-      const row=document.createElement("div");row.className="row";
-      const n=document.createElement("div");n.className="name";n.textContent=f.name;
-      const s=document.createElement("span");s.className="size";s.textContent=fmt(f.size);
-      const a=document.createElement("a");a.className="btn";a.href="f/"+f.id;a.textContent="Download";a.setAttribute("download",f.name);
-      row.append(n,s,a);box.append(row);
-    }
-  }catch(e){}
-}
-load(); setInterval(load,4000);
-document.getElementById("pick").addEventListener("change",e=>{for(const f of e.target.files) upload(f); e.target.value=""});
-function upload(file){
-  const w=document.createElement("div");w.className="up";
-  const t=document.createElement("div");t.className="name";t.textContent=file.name;
-  const p=document.createElement("progress");p.max=1;p.value=0;
-  const s=document.createElement("div");s.className="size";s.textContent="Sending\\u2026";
-  w.append(t,p,s);document.getElementById("ups").prepend(w);
-  if(file.size>__MAX__){s.textContent="Too big - the limit is __MAXMB__ MB";return}
-  const x=new XMLHttpRequest();x.open("POST","upload?name="+encodeURIComponent(file.name));
-  x.upload.onprogress=e=>{if(e.lengthComputable){p.value=e.loaded/e.total;s.textContent=fmt(e.loaded)+" of "+fmt(e.total)}};
-  x.onload=()=>{if(x.status===200){p.value=1;s.textContent="Sent \\u2713"}else{s.textContent="Failed: "+(x.responseText||x.status)}};
-  x.onerror=()=>{s.textContent="Failed: connection lost"};
-  x.send(file);
-}
-</script></body></html>"""
+ try{const r=await fetch("list",{cache:"no-store"});if(r.status===404){location.href="/";return}if(!r.ok)return;
+  const txt=await r.text();if(txt===last)return;last=txt;
+  const files=JSON.parse(txt),g=document.getElementById("grid");g.replaceChildren();
+  document.getElementById("count").textContent=files.length?files.length+(files.length>1?" files":" file")+" \\u00b7 tap Download to save":"";
+  if(!files.length){g.append(E("p","empty","Nothing is shared right now. This page updates by itself."));return}
+  for(const f of files){
+   const card=E("div","card"),pic=E("a","pic");
+   pic.href="f/"+f.id+"?view=1";pic.target="_blank";pic.rel="noopener";
+   if(f.thumb)pic.style.backgroundImage="url(t/"+f.id+")";else pic.textContent=f.kind.toUpperCase();
+   if(f.kind==="Video")pic.append(E("span","tag","VIDEO"));
+   const meta=E("div","meta"),a=E("a","btn","Download");a.href="f/"+f.id;a.setAttribute("download",f.name);
+   meta.append(E("div","nm",f.name),E("div","sz",fmt(f.size)),a);card.append(pic,meta);g.append(card)}
+ }catch(e){}}
+load();setInterval(load,4000);
+document.getElementById("pick").addEventListener("change",e=>{for(const f of e.target.files)upload(f);e.target.value=""});
+function upload(file){const w=E("div","u"),p=E("progress"),s=E("div","s","Sending\\u2026");p.max=1;p.value=0;
+ w.append(E("div",null,file.name),p,s);document.getElementById("ups").prepend(w);
+ if(file.size>__MAX__){s.textContent="Too big. The limit is __MAXMB__ MB.";return}
+ const x=new XMLHttpRequest();x.open("POST","upload?name="+encodeURIComponent(file.name));
+ x.upload.onprogress=e=>{if(e.lengthComputable){p.value=e.loaded/e.total;s.textContent=fmt(e.loaded)+" of "+fmt(e.total)}};
+ x.onload=()=>{if(x.status===200){p.value=1;s.textContent="Sent \\u2713"}else s.textContent="Failed: "+(x.responseText||x.status)};
+ x.onerror=()=>{s.textContent="Failed: connection lost"};x.send(file)}
+</script></main></body></html>"""
 
 _BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -930,6 +984,15 @@ def lan_ip():
         s.close()
 
 
+def clean_code(code):
+    digits = re.sub(r"\D", "", str(code or ""))
+    return digits if len(digits) == CODE_LEN else None
+
+
+def nice_code(code):
+    return f"{code[:3]} {code[3:]}"
+
+
 def downloads_dir():
     if os.name == "nt":
         try:
@@ -969,19 +1032,39 @@ def google_drive_folder():
     return None
 
 
-class ShareServer:
-    """A tiny web server for the local network. Anyone who opens the secret
-    link can download the shared files and upload files to receive_dir."""
+class _ExclusiveHTTPServer(http.server.ThreadingHTTPServer):
+    """Python's default lets a second server on Windows bind a port that's
+    already taken, and then it never gets any traffic. Claim ports exclusively."""
+    allow_reuse_address = os.name != "nt"
 
-    def __init__(self, receive_dir, log):
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class ShareServer:
+    """A tiny web server for the local network. Whoever has the 6-digit code
+    can see and download the shared files and send files to receive_dir."""
+
+    MAX_FAILS = 10          # wrong codes per address ...
+    FAIL_WINDOW = 300       # ... within this many seconds locks that address out
+
+    def __init__(self, receive_dir, log, thumbnail=None):
         self.receive_dir = receive_dir
         self.log = log                      # thread-safe callable(str)
-        self.token = secrets.token_urlsafe(6).replace("-", "x").replace("_", "y")
-        self.host = socket.gethostname()
+        self.thumbnail = thumbnail          # callable(path, kind) -> jpeg bytes | None
+        self.code = f"{secrets.randbelow(10 ** CODE_LEN):0{CODE_LEN}d}"
+        self.host = socket.gethostname().removesuffix(".local")
         self._files = {}                    # id -> path
         self._next_id = 1
         self._lock = threading.Lock()
+        self._thumbs = {}                   # (path, mtime) -> bytes | None
+        self._fails = collections.defaultdict(list)
         self.httpd = None
+        self._udp = None
+
+    # -- files
 
     def set_files(self, paths):
         with self._lock:
@@ -997,13 +1080,52 @@ class ShareServer:
         with self._lock:
             return dict(self._files)
 
-    def start(self):
-        server = self
-        handler = type("Handler", (ShareHandler,), {"share": server})
-        last_err = None
-        for port in (8765, 8766, 8767, 8780, 0):
+    def listing(self):
+        items = []
+        for i, p in self.files().items():
             try:
-                self.httpd = http.server.ThreadingHTTPServer(("0.0.0.0", port), handler)
+                kind = kind_of(p)
+                items.append({"id": i, "name": os.path.basename(p), "size": os.path.getsize(p), "kind": kind,
+                              "thumb": kind in ("Image", "Video") and self.thumbnail is not None})
+            except OSError:
+                pass
+        return items
+
+    def thumb_for(self, path):
+        try:
+            key = (path, os.path.getmtime(path))
+        except OSError:
+            return None
+        if key not in self._thumbs:
+            data = None
+            try:
+                data = self.thumbnail(path, kind_of(path), 360) if self.thumbnail else None
+            except Exception:
+                pass
+            self._thumbs[key] = data
+        return self._thumbs[key]
+
+    # -- code checks
+
+    def blocked(self, ip):
+        now = time.time()
+        self._fails[ip] = [t for t in self._fails[ip] if now - t < self.FAIL_WINDOW]
+        return len(self._fails[ip]) >= self.MAX_FAILS
+
+    def check_code(self, ip, code):
+        if secrets.compare_digest(str(code).encode(), self.code.encode()):
+            return True
+        self._fails[ip].append(time.time())
+        return False
+
+    # -- life
+
+    def start(self):
+        handler = type("Handler", (ShareHandler,), {"share": self})
+        last_err = None
+        for port in (*SHARE_HTTP_PORTS, 0):
+            try:
+                self.httpd = _ExclusiveHTTPServer(("0.0.0.0", port), handler)
                 break
             except OSError as e:
                 last_err = e
@@ -1011,12 +1133,53 @@ class ShareServer:
             raise last_err or OSError("No free port")
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self._start_discovery()
+
+    def _start_discovery(self):
+        """Answer 'CONDENSER?<code>' broadcasts so other Condensers find us by code."""
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", DISCOVERY_PORT))
+        except OSError:
+            return  # another sender on this PC has the port; the subnet scan still finds us
+        self._udp = s
+
+        def serve():
+            while self._udp is s:
+                try:
+                    data, addr = s.recvfrom(256)
+                except OSError:
+                    break
+                msg = data.decode("ascii", "ignore").strip()
+                if msg.startswith("CONDENSER?") and secrets.compare_digest(
+                        msg[len("CONDENSER?"):].encode(), self.code.encode()):
+                    reply = json.dumps({"app": "Condenser", "port": self.port, "host": self.host})
+                    try:
+                        s.sendto(reply.encode(), addr)
+                    except OSError:
+                        pass
+        threading.Thread(target=serve, daemon=True).start()
+
+    @property
+    def port(self):
+        return self.httpd.server_address[1]
+
+    @property
+    def base_url(self):
+        return f"http://{lan_ip()}:{self.port}"
 
     @property
     def url(self):
-        return f"http://{lan_ip()}:{self.httpd.server_address[1]}/{self.token}/"
+        return f"{self.base_url}/c/{self.code}/"
 
     def stop(self):
+        udp, self._udp = self._udp, None
+        if udp:
+            try:
+                udp.close()
+            except OSError:
+                pass
         if self.httpd:
             httpd, self.httpd = self.httpd, None
             threading.Thread(target=lambda: (httpd.shutdown(), httpd.server_close()), daemon=True).start()
@@ -1031,50 +1194,74 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def _route(self):
+        """/c/<code>/rest... -> (rest parts, query); sends the error itself and
+        returns (None, None) when the code is wrong or this address is locked out."""
         parsed = urllib.parse.urlsplit(self.path)
         parts = [urllib.parse.unquote(p) for p in parsed.path.split("/")[1:]]
-        if not parts or not secrets.compare_digest(parts[0].encode(), self.share.token.encode()):
+        query = urllib.parse.parse_qs(parsed.query)
+        if parts in ([], [""]) or parts == ["favicon.ico"]:
+            return parts, query
+        ip = self.client_address[0]
+        if len(parts) < 2 or parts[0] != "c":
             self.send_error(404)
             return None, None
-        return parts[1:], urllib.parse.parse_qs(parsed.query)
+        if self.share.blocked(ip):
+            self._send(429, "Too many wrong codes. Wait a few minutes.")
+            return None, None
+        if not self.share.check_code(ip, parts[1]):
+            self._send(404, "Wrong code")
+            return None, None
+        return ["c", *parts[2:]], query
 
-    def _send(self, code, body, ctype="text/plain; charset=utf-8"):
+    def _send(self, code, body, ctype="text/plain; charset=utf-8", cache=False):
         data = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "max-age=600" if cache else "no-store")
         self.end_headers()
         self.wfile.write(data)
 
+    def _page(self, template):
+        host = html.escape(self.share.host)
+        page = (template.replace("__HOST__", host).replace("__MAXMB__", f"{MAX_INPUT_MB:,}")
+                .replace("__MAX__", str(MAX_INPUT_MB * MB)))
+        self._send(200, page, "text/html; charset=utf-8")
+
     def do_GET(self):
-        parts, _ = self._route()
+        parts, query = self._route()
         if parts is None:
             return
-        if parts == []:  # /token  ->  /token/
+        if parts in ([], [""]):
+            return self._page(CODE_PAGE)
+        if parts == ["favicon.ico"]:
+            return self.send_error(404)
+        rest = parts[1:]
+        if rest == []:                      # /c/123456  ->  /c/123456/
             self.send_response(301)
-            self.send_header("Location", f"/{self.share.token}/")
+            self.send_header("Location", f"/c/{self.share.code}/")
             self.send_header("Content-Length", "0")
             self.end_headers()
-        elif parts == [""]:
-            page = (SHARE_PAGE.replace("__HOST__", html.escape(self.share.host))
-                    .replace("__MAXMB__", f"{MAX_INPUT_MB:,}")
-                    .replace("__MAX__", str(MAX_INPUT_MB * MB)))
-            self._send(200, page, "text/html; charset=utf-8")
-        elif parts == ["list"]:
-            items = []
-            for i, p in self.share.files().items():
-                try:
-                    items.append({"id": i, "name": os.path.basename(p), "size": os.path.getsize(p)})
-                except OSError:
-                    pass
-            self._send(200, json.dumps(items), "application/json")
-        elif len(parts) == 2 and parts[0] == "f" and parts[1].isdigit():
-            self._download(self.share.files().get(int(parts[1])))
+        elif rest == [""]:
+            self._page(FILES_PAGE)
+        elif rest == ["ping"]:
+            self._send(200, json.dumps({"app": "Condenser", "host": self.share.host}), "application/json")
+        elif rest == ["list"]:
+            self._send(200, json.dumps(self.share.listing()), "application/json")
+        elif len(rest) == 2 and rest[0] in ("f", "t") and rest[1].isdigit():
+            path = self.share.files().get(int(rest[1]))
+            if rest[0] == "t":
+                data = self.share.thumb_for(path) if path else None
+                if data:
+                    self._send(200, data, "image/jpeg", cache=True)
+                else:
+                    self.send_error(404)
+            else:
+                self._download(path, inline="view" in query)
         else:
             self.send_error(404)
 
-    def _download(self, path):
+    def _download(self, path, inline=False):
         if not path or not os.path.isfile(path):
             self.send_error(404, "That file is no longer shared")
             return
@@ -1085,21 +1272,24 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(size))
         self.send_header("Content-Disposition",
-                         "attachment; filename*=UTF-8''" + urllib.parse.quote(name))
+                         ("inline" if inline else "attachment") + "; filename*=UTF-8''" + urllib.parse.quote(name))
         self.end_headers()
-        self.share.log(f"Sending {name} to {self.client_address[0]}…")
+        if not inline:
+            self.share.log(f"Sending {name} to {self.client_address[0]}…")
         try:
             with open(path, "rb") as f:
                 shutil.copyfileobj(f, self.wfile, 1024 * 1024)
-            self.share.log(f"Sent {name} ({fmt_size(size)}) to {self.client_address[0]}")
+            if not inline:
+                self.share.log(f"Sent {name} ({fmt_size(size)}) to {self.client_address[0]}")
         except (ConnectionError, OSError):
-            self.share.log(f"Stopped sending {name} (the other device disconnected)")
+            if not inline:
+                self.share.log(f"Stopped sending {name} (the other device disconnected)")
 
     def do_POST(self):
         parts, query = self._route()
         if parts is None:
             return
-        if parts != ["upload"]:
+        if parts[1:] != ["upload"]:
             self.send_error(404)
             return
         name = safe_filename((query.get("name") or ["file"])[0])
@@ -1142,6 +1332,188 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
         self._send(200, "ok")
 
 
+# ----------------------------------------------------------------- receiving --
+
+def _http_json(url, timeout=4):
+    import urllib.request
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def find_sender(code, wait=1.6):
+    """Find the Condenser sharing `code` on this network.
+    Returns (base_url, host name) or None. Tries a UDP broadcast first, then
+    asks every address on the local /24 subnet directly."""
+    ip = lan_ip()
+    targets = ["255.255.255.255", "127.0.0.1"]
+    if ip.count(".") == 3 and not ip.startswith("127."):
+        targets.append(ip.rsplit(".", 1)[0] + ".255")
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.settimeout(0.3)
+        msg = f"CONDENSER?{code}".encode()
+        end = time.time() + wait
+        next_send = 0
+        while time.time() < end:
+            if time.time() >= next_send:
+                for t in targets:
+                    try:
+                        s.sendto(msg, (t, DISCOVERY_PORT))
+                    except OSError:
+                        pass
+                next_send = time.time() + 0.5
+            try:
+                data, addr = s.recvfrom(512)
+            except (socket.timeout, OSError):
+                continue
+            try:
+                info = json.loads(data.decode("utf-8"))
+                if info.get("app") == "Condenser":
+                    host_ip = ip if addr[0].startswith("127.") and not ip.startswith("127.") else addr[0]
+                    return f"http://{host_ip}:{int(info['port'])}", info.get("host") or host_ip
+            except (ValueError, KeyError, TypeError):
+                continue
+    finally:
+        s.close()
+
+    # Broadcasts can be blocked (guest Wi-Fi, some routers): ask each address directly.
+    from concurrent.futures import ThreadPoolExecutor
+    hosts = ["127.0.0.1"]
+    if ip.count(".") == 3 and not ip.startswith("127."):
+        prefix = ip.rsplit(".", 1)[0]
+        hosts = [ip] + [f"{prefix}.{i}" for i in range(1, 255) if f"{prefix}.{i}" != ip]
+
+    def probe(target):
+        h, port = target
+        try:
+            with socket.create_connection((h, port), timeout=0.5):
+                pass
+        except OSError:
+            return None
+        try:
+            info = _http_json(f"http://{h}:{port}/c/{code}/ping", timeout=2)
+            if info.get("app") == "Condenser":
+                return f"http://{h}:{port}", info.get("host") or h
+        except Exception:
+            return None
+        return None
+
+    with ThreadPoolExecutor(max_workers=96) as pool:
+        for found in pool.map(probe, [(h, p) for p in SHARE_HTTP_PORTS[:3] for h in hosts]):
+            if found:
+                pool.shutdown(wait=False, cancel_futures=True)
+                return found
+    return None
+
+
+# ------------------------------------------------------------------ updates --
+
+UPDATE_REPO = "epic007ok/condenser"
+UPDATE_BASE = f"https://github.com/{UPDATE_REPO}/releases/download/latest/"
+
+
+def build_info():
+    """Version stamped in by the GitHub build; {"build": 0} when run from source."""
+    try:
+        with open(os.path.join(app_dir(), "build_info.json"), encoding="utf-8") as f:
+            info = json.load(f)
+        return {"build": int(info.get("build", 0)), "version": str(info.get("version", "dev"))}
+    except (OSError, ValueError, TypeError):
+        return {"build": 0, "version": "dev"}
+
+
+def _web(url, timeout=10):
+    import ssl
+    import urllib.request
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ctx = ssl.create_default_context()
+    req = urllib.request.Request(url, headers={"User-Agent": "Condenser-updater"})
+    return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+
+
+def update_asset_name():
+    if IS_MAC:
+        import platform
+        return "Condenser-mac-apple-silicon.zip" if platform.machine() == "arm64" else "Condenser-mac-intel.zip"
+    if os.name == "nt":
+        return "Condenser-windows.zip"
+    return None
+
+
+def install_target():
+    """What an update replaces: the .app on a Mac, the app folder on Windows.
+    None when running from source or from somewhere that doesn't look like ours."""
+    if not getattr(sys, "frozen", False):
+        return None
+    exe = os.path.abspath(sys.executable)
+    if IS_MAC:
+        app = os.path.dirname(os.path.dirname(os.path.dirname(exe)))
+        return app if app.endswith(".app") else None
+    if os.name == "nt":
+        d = os.path.dirname(exe)
+        if os.path.basename(exe).lower() == "condenser.exe" and os.path.isdir(os.path.join(d, "_internal")):
+            return d
+    return None
+
+
+def _ps_quote(text):
+    return "'" + text.replace("'", "''") + "'"
+
+
+def launch_swap(target, new, tmp):
+    """Start a helper that waits for this process to quit, swaps in the new
+    version (keeping the old one if anything fails) and reopens the app."""
+    pid = os.getpid()
+    if IS_MAC:
+        import shlex
+        sh = os.path.join(tmp, "swap.sh")
+        with open(sh, "w", encoding="utf-8", newline="\n") as f:
+            f.write(f"""#!/bin/bash
+APP={shlex.quote(target)}; NEW={shlex.quote(new)}; TMP={shlex.quote(tmp)}
+while kill -0 {pid} 2>/dev/null; do sleep 0.25; done
+sleep 0.4
+OLD="$APP.old-$$"
+if mv "$APP" "$OLD"; then
+  if ditto "$NEW" "$APP"; then rm -rf "$OLD"; else rm -rf "$APP"; mv "$OLD" "$APP"; fi
+fi
+xattr -dr com.apple.quarantine "$APP" 2>/dev/null
+open "$APP"
+rm -rf "$TMP"
+""")
+        subprocess.Popen(["/bin/bash", sh], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    ps1 = os.path.join(tmp, "swap.ps1")
+    with open(ps1, "w", encoding="utf-8-sig") as f:
+        f.write(f"""$ErrorActionPreference = 'Stop'
+$dir = {_ps_quote(target)}; $new = {_ps_quote(new)}; $tmp = {_ps_quote(tmp)}
+while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 250 }}
+Start-Sleep -Milliseconds 500
+$cur = Join-Path $dir '_internal'
+$old = Join-Path $dir ('_internal.old-' + [guid]::NewGuid().ToString('N'))
+try {{
+  Move-Item -LiteralPath $cur -Destination $old
+  Copy-Item -Path (Join-Path $new '*') -Destination $dir -Recurse -Force
+  Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue
+}} catch {{
+  if (Test-Path -LiteralPath $old) {{
+    Remove-Item -LiteralPath $cur -Recurse -Force -ErrorAction SilentlyContinue
+    Move-Item -LiteralPath $old -Destination $cur
+  }}
+}}
+Start-Process -FilePath (Join-Path $dir 'Condenser.exe')
+Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+""")
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | NO_WINDOW
+    subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                      "-File", ps1], creationflags=flags, close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 # ---------------------------------------------------------------------- app --
 
 def app_dir():
@@ -1164,7 +1536,35 @@ def settings_file():
 DEFAULT_SETTINGS = {
     "target_mb": "", "level": "Balanced", "codec": "libx264", "max_res": "auto",
     "speed": "instant", "img_format": "auto", "fps_cap": False, "out_dir": None, "receive_dir": None, "auto_add": False,
+    "target_unit": "MB", "prefs": dict(PREF_DEFAULTS),
 }
+
+
+def clean_prefs(raw, base=None):
+    """Keep known preference keys with sane values."""
+    out = dict(base or PREF_DEFAULTS)
+    if not isinstance(raw, dict):
+        return out
+    for k, v in raw.items():
+        if k not in PREF_DEFAULTS:
+            continue
+        d = PREF_DEFAULTS[k]
+        if isinstance(d, bool):
+            out[k] = bool(v)
+        elif k == "volume":
+            out[k] = max(0, min(100, int(v))) if isinstance(v, (int, float)) else d
+        elif k == "ui_scale":
+            out[k] = max(85, min(120, int(v))) if isinstance(v, (int, float)) else d
+        elif k == "tip_delay":
+            out[k] = max(150, min(2000, int(v))) if isinstance(v, (int, float)) else d
+        elif k == "accent":
+            out[k] = v if v in ACCENTS else d
+        elif k == "motion":
+            out[k] = v if v in ("full", "calm") else d
+        elif k == "suffix":
+            v = _BAD_CHARS.sub("", str(v or "")).strip()[:30]
+            out[k] = v or d
+    return out
 
 
 def load_settings():
@@ -1187,6 +1587,9 @@ def load_settings():
         s["speed"] = "instant"
     if s["img_format"] not in IMG_FORMATS:
         s["img_format"] = "auto"
+    if s["target_unit"] not in UNITS:
+        s["target_unit"] = "MB"
+    s["prefs"] = clean_prefs(s.get("prefs"))
     return s
 
 
@@ -1251,10 +1654,14 @@ class Api:
         self._running = False
         self._worker = None
         self._settings = load_settings()
+        self._engine.suffix = self._settings["prefs"]["suffix"]
         self._server = None
         self._share_paths = []
         self._last_progress = 0.0
         self._thumbs = {}
+        self._recv = None
+        self._update = None
+        self._updating = False
         threading.Thread(target=self._engine.gpu, daemon=True).start()
 
     # -- plumbing
@@ -1299,6 +1706,7 @@ class Api:
             "max_mb": MAX_INPUT_MB,
             "gpu": self._engine.gpu().get("name"),
             "platform": "mac" if IS_MAC else ("windows" if os.name == "nt" else "linux"),
+            "version": build_info()["version"],
             "share": self._share_state(),
         }
 
@@ -1306,6 +1714,11 @@ class Api:
         for k, v in (values or {}).items():
             if k in ("target_mb", "level", "codec", "max_res", "speed", "img_format", "fps_cap", "auto_add"):
                 self._settings[k] = v
+            elif k == "target_unit" and v in UNITS:
+                self._settings[k] = v
+            elif k == "prefs":
+                self._settings["prefs"] = clean_prefs(v, self._settings.get("prefs"))
+                self._engine.suffix = self._settings["prefs"]["suffix"]
         self._save_settings()
         return True
 
@@ -1330,7 +1743,7 @@ class Api:
             if os.path.isdir(p):
                 for dirpath, _, names in os.walk(p):
                     files += [os.path.join(dirpath, n) for n in sorted(names)
-                              if kind_of(n) != "File" and "_condensed" not in n]
+                              if kind_of(n) != "File" and self._engine.suffix not in n]
             elif os.path.isfile(p):
                 files.append(p)
         for f in files:
@@ -1383,6 +1796,12 @@ class Api:
             target = job.out_path if job.out_path and os.path.exists(job.out_path) else job.path
             reveal(target)
 
+    def reveal_outputs(self):
+        """Show where the last finished file went."""
+        done = [j for j in self._jobs.values() if j.state == "done" and j.out_path and os.path.exists(j.out_path)]
+        if done:
+            reveal(done[-1].out_path)
+
     def choose_out_dir(self):
         paths = self._dialog("FOLDER")
         if paths:
@@ -1401,15 +1820,19 @@ class Api:
         if self._running:
             return {"error": "Already pressing."}
         self.save_settings(opts)
-        raw = str(opts.get("target_mb") or "").strip().lower().replace("mb", "").strip()
+        raw = str(opts.get("target_mb") or "").strip().upper()
+        unit = opts.get("target_unit") if opts.get("target_unit") in UNITS else "MB"
+        for u in UNITS:
+            if raw.endswith(u):
+                raw, unit = raw[:-2].strip(), u
         target = 0.0
         if raw:
             try:
-                target = float(raw)
+                target = float(raw) * UNITS[unit]
                 if target <= 0:
                     raise ValueError
             except ValueError:
-                return {"error": "Target size needs to be a number of MB, like 25. Clear it to use Pressure instead."}
+                return {"error": "Target size needs to be a number, like 25. Clear it to use Pressure instead."}
         out_dir = self._settings.get("out_dir")
         if out_dir and not os.path.isdir(out_dir):
             return {"error": "The Save to folder doesn't exist any more. Pick another one."}
@@ -1505,6 +1928,8 @@ class Api:
             q.make(fit=True)
             qr = ["".join("1" if c else "0" for c in row) for row in q.get_matrix()]
         return {"on": bool(self._server), "url": self._server.url if self._server else "",
+                "code": nice_code(self._server.code) if self._server else "",
+                "base": self._server.base_url if self._server else "",
                 "qr": qr, "files": files, "receive_dir": self._receive_dir(),
                 "auto_add": bool(self._settings.get("auto_add")),
                 "gdrive": google_drive_folder()}
@@ -1545,14 +1970,14 @@ class Api:
             return self._share_state()
         if lan_ip().startswith("127."):
             return {**self._share_state(), "error": "This PC isn't connected to a network."}
-        srv = ShareServer(self._receive_dir(), self._share_log)
+        srv = ShareServer(self._receive_dir(), self._share_log, thumbnail=self._engine.thumbnail)
         srv.set_files(list(self._share_paths))
         try:
             srv.start()
         except OSError as e:
             return {**self._share_state(), "error": f"Couldn't start sharing: {e}"}
         self._server = srv
-        self._emit("share-log", msg=f"Sharing at {srv.url}")
+        self._emit("share-log", msg=f"Sharing with code {nice_code(srv.code)}")
         return self._share_state()
 
     def _share_log(self, msg, received=None):
@@ -1561,6 +1986,174 @@ class Api:
             res = self.add_paths([received])
             if res.get("added"):
                 self._emit("jobs-added", jobs=res["added"])
+
+    # -- receiving by code
+
+    def receive_find(self, code):
+        code = clean_code(code)
+        if not code:
+            return {"error": "Type the 6-digit code from the other device."}
+        found = find_sender(code)
+        if not found:
+            return {"error": "Couldn't find that code. Check the digits, and that both devices "
+                             "are on the same Wi-Fi and the other one is still sharing."}
+        base, host = found
+        try:
+            files = _http_json(f"{base}/c/{code}/list")
+        except Exception:
+            return {"error": f"Found {host}, but couldn't read its files. Try again."}
+
+        def thumb(f):
+            if not f.get("thumb"):
+                return None
+            try:
+                with urllib.request.urlopen(f"{base}/c/{code}/t/{f['id']}", timeout=20) as r:
+                    import base64
+                    return "data:image/jpeg;base64," + base64.b64encode(r.read()).decode("ascii")
+            except Exception:
+                return None
+
+        import urllib.request
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            thumbs = list(pool.map(thumb, files[:120]))
+        out = []
+        for i, f in enumerate(files):
+            out.append({"id": f["id"], "name": f["name"], "size": f["size"], "kind": f.get("kind", "File"),
+                        "thumb": thumbs[i] if i < len(thumbs) else None})
+        self._recv = {"base": base, "code": code, "host": host, "files": {f["id"]: f for f in files}}
+        self._emit("share-log", msg=f"Connected to {host}")
+        return {"host": host, "code": nice_code(code), "files": out, "receive_dir": self._receive_dir()}
+
+    def receive_download(self, ids):
+        r = self._recv
+        if not r:
+            return {"error": "Find a code first."}
+        picked = []
+        for i in ids or []:
+            try:
+                i = int(i)
+            except (TypeError, ValueError):
+                continue
+            if i in r["files"]:
+                picked.append(i)
+        threading.Thread(target=self._receive_work, args=(r, picked), daemon=True).start()
+        return {"ok": True}
+
+    def _receive_work(self, r, ids):
+        import urllib.request
+        folder = self._receive_dir()
+        for i in ids:
+            f = r["files"][i]
+            self._emit("recv", id=i, state="working", frac=0)
+            dest = part = None
+            try:
+                os.makedirs(folder, exist_ok=True)
+                dest = unique_in(folder, safe_filename(f["name"]))
+                part = dest + ".part"
+                with urllib.request.urlopen(f"{r['base']}/c/{r['code']}/f/{i}", timeout=20) as resp, \
+                        open(part, "wb") as out:
+                    total = int(resp.headers.get("Content-Length") or f.get("size") or 0)
+                    done, last = 0, 0.0
+                    while chunk := resp.read(1024 * 1024):
+                        out.write(chunk)
+                        done += len(chunk)
+                        if time.time() - last > 0.15 and total:
+                            last = time.time()
+                            self._emit("recv", id=i, state="working", frac=min(done / total, 1))
+                if total and done < total:
+                    raise OSError("the connection dropped")
+                os.replace(part, dest)
+                self._emit("recv", id=i, state="done", frac=1, path=dest)
+                self._emit("share-log", msg=f"Downloaded {os.path.basename(dest)} from {r['host']}")
+                if self._settings.get("auto_add") and not self._running:
+                    res = self.add_paths([dest])
+                    if res.get("added"):
+                        self._emit("jobs-added", jobs=res["added"])
+            except Exception as e:
+                if part:
+                    try:
+                        os.remove(part)
+                    except OSError:
+                        pass
+                self._emit("recv", id=i, state="error", message=str(e) or "download failed")
+
+    def receive_reveal(self, path):
+        if path and os.path.exists(path):
+            reveal(path)
+
+    # -- updates
+
+    def check_update(self):
+        cur = build_info()
+        if cur["build"] <= 0 or not update_asset_name():
+            return {"available": False, "current": cur["version"]}
+        try:
+            with _web(UPDATE_BASE + "version.json", timeout=8) as r:
+                latest = json.loads(r.read().decode("utf-8"))
+        except Exception:
+            return {"available": False, "current": cur["version"], "offline": True}
+        self._update = latest
+        avail = int(latest.get("build", 0)) > cur["build"]
+        return {"available": avail, "current": cur["version"], "latest": latest.get("version"),
+                "notes": latest.get("notes", "")}
+
+    def install_update(self):
+        if self._running:
+            return {"error": "Wait for the press to finish, then update."}
+        if self._updating:
+            return {"ok": True}
+        target = install_target()
+        asset = update_asset_name()
+        if not target or not asset:
+            return {"error": "This copy can't update itself. Download the new version from GitHub instead."}
+        if not os.access(os.path.dirname(target) if IS_MAC else target, os.W_OK):
+            return {"error": ("Move Condenser into your Applications folder first, then update."
+                              if IS_MAC else "Condenser's folder is read-only, so it can't update itself.")}
+        self._updating = True
+        threading.Thread(target=self._update_work, args=(target, asset), daemon=True).start()
+        return {"ok": True}
+
+    def _update_work(self, target, asset):
+        tmp = tempfile.mkdtemp(prefix="condenser_update_")
+        try:
+            zpath = os.path.join(tmp, asset)
+            with _web(UPDATE_BASE + asset, timeout=30) as r, open(zpath, "wb") as out:
+                total = int(r.headers.get("Content-Length") or 0)
+                done, last = 0, 0.0
+                while chunk := r.read(1024 * 1024):
+                    out.write(chunk)
+                    done += len(chunk)
+                    if total and time.time() - last > 0.2:
+                        last = time.time()
+                        self._emit("update", stage="download", frac=done / total)
+            if total and done < total:
+                raise OSError("the download was cut short")
+            self._emit("update", stage="unpack", frac=1)
+            out_dir = os.path.join(tmp, "new")
+            os.makedirs(out_dir)
+            if IS_MAC:
+                subprocess.run(["ditto", "-x", "-k", zpath, out_dir], check=True)
+                new = os.path.join(out_dir, "Condenser.app")
+            else:
+                with zipfile.ZipFile(zpath) as z:
+                    z.extractall(out_dir)
+                new = os.path.join(out_dir, "Condenser")
+                if not os.path.isfile(os.path.join(new, "Condenser.exe")):
+                    raise OSError("the download didn't contain Condenser")
+            if not os.path.exists(new):
+                raise OSError("the download didn't contain Condenser")
+            os.remove(zpath)
+            launch_swap(target, new, tmp)
+            self._emit("update", stage="restart", frac=1)
+            time.sleep(0.8)
+            w = self._window
+            if w:
+                w.destroy()
+        except Exception as e:
+            self._updating = False
+            shutil.rmtree(tmp, ignore_errors=True)
+            self._emit("update", stage="error", message=str(e) or "unknown error")
 
     def copy(self, text):
         return set_clipboard(text)

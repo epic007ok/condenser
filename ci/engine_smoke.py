@@ -20,11 +20,11 @@ spec = importlib.util.spec_from_file_location("condenser", src, loader=importlib
 c = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(c)
 
-ff = imageio_ffmpeg.get_ffmpeg_exe() if imageio_ffmpeg else shutil.which("ffmpeg")
+ff = os.environ.get("FFMPEG_EXE") or (imageio_ffmpeg.get_ffmpeg_exe() if imageio_ffmpeg else shutil.which("ffmpeg"))
 e = c.Engine()
 e.ffmpeg, e.ffprobe = ff, None
 print("ffmpeg:", ff)
-print("videotoolbox encoder in this ffmpeg:", e.has_encoder("h264_videotoolbox"))
+print("encoders in this ffmpeg:", {k: e.has_encoder(k) for k in ("h264_videotoolbox", "h264_amf", "h264_nvenc", "h264_qsv")})
 print("hardware encoder that works here:", e.gpu() or "none (CPU will be used)")
 
 d = tempfile.mkdtemp()

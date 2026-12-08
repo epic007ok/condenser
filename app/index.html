@@ -24,21 +24,24 @@
   <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.2" r=".6"/></symbol>
   <symbol id="i-bt" viewBox="0 0 24 24"><path d="m7 7 10 10-5 4V3l5 4L7 17"/></symbol>
   <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 9.5a4.25 4.25 0 0 1-.5 8.5z"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
 </svg>
 
 <div class="app">
   <!-- settings strip: every setting in view, nothing in menus -->
   <header class="strip" aria-label="Settings">
-    <div class="brand"><svg class="i"><use href="#i-logo"/></svg><span>CONDENSER</span></div>
+    <div class="brand"><svg class="i"><use href="#i-logo"/></svg><span>CONDENSER</span>
+      <button class="gearbtn" id="settingsBtn" aria-label="Settings" aria-haspopup="dialog"><svg class="i"><use href="#i-gear"/></svg></button>
+    </div>
     <div class="rows">
       <div class="row">
         <div class="grp target">
           <label class="label" for="target">Target size</label>
           <div class="target-line">
             <div class="target-box" id="targetBox">
-              <input id="target" inputmode="decimal" placeholder="Off" autocomplete="off" spellcheck="false" title="Videos and photos are pressed to land just under this. Off uses Pressure instead.">
-              <span>MB</span>
+              <input id="target" inputmode="decimal" placeholder="Off" autocomplete="off" spellcheck="false" aria-label="Target size">
+              <select id="unit" class="unit" aria-label="Target size unit"><option>KB</option><option selected>MB</option><option>GB</option></select>
             </div>
             <div class="chips" role="group" aria-label="Common upload limits">
               <button class="chip" data-mb="10">10</button>
@@ -162,6 +165,7 @@
 
   <footer class="foot">
     <div class="summary" id="summary">No files loaded</div>
+    <button class="update-pill" id="updateBtn" hidden><span class="dot"></span><span id="updateText">Update available</span></button>
     <span class="safe"><svg class="i"><use href="#i-shield"/></svg>Originals are never touched</span>
     <button class="btn" id="add" title="Add files (Ctrl+O)" aria-label="Add files"><svg class="i"><use href="#i-plus"/></svg><span class="lbl">Add files</span></button>
     <button class="btn" id="addFolder" title="Add folder" aria-label="Add folder"><svg class="i"><use href="#i-folder"/></svg><span class="lbl">Add folder</span></button>
@@ -171,13 +175,97 @@
   </footer>
 </div>
 
+<!-- settings: the control panel -->
+<div class="cp-veil" id="cpVeil" hidden>
+  <div class="cpanel" id="cpanel" role="dialog" aria-modal="true" aria-labelledby="cpTitle" tabindex="-1">
+    <div class="cp-hazard" aria-hidden="true"></div>
+    <header class="cp-head">
+      <div class="cp-plate">
+        <h2 id="cpTitle">CONTROL PANEL</h2>
+        <span class="cp-serial" id="cpVersion">CONDENSER</span>
+      </div>
+      <button class="iconbtn" id="cpClose" aria-label="Close settings"><svg class="i"><use href="#i-x"/></svg></button>
+    </header>
+    <div class="cp-bays">
+      <section class="bay" aria-labelledby="bSound">
+        <h3 id="bSound"><i></i>Sound</h3>
+        <div class="ctl"><div class="ctl-txt"><b>Finish sound</b><span>Plays when a press run is done</span></div><button class="rocker" data-pref="sound" role="switch"><span>O</span><span>I</span></button></div>
+        <div class="ctl"><div class="ctl-txt"><b>Volume</b><span>How loud the finish sound is</span></div><div class="knob" data-pref="volume" data-min="0" data-max="100" data-step="5" data-fmt="pct" role="slider" tabindex="0" aria-label="Volume"><div class="knob-cap"><i></i></div><output></output></div></div>
+        <button class="pushbtn" id="cpTestSound">Test sound</button>
+      </section>
+
+      <section class="bay" aria-labelledby="bLook">
+        <h3 id="bLook"><i></i>Look</h3>
+        <div class="ctl col"><div class="ctl-txt"><b>Accent lamp</b><span>The colour of buttons and highlights</span></div>
+          <div class="lamps" role="radiogroup" aria-label="Accent colour" data-pref="accent">
+            <button role="radio" data-v="yellow" aria-label="Yellow" style="--c:#ffc400"></button>
+            <button role="radio" data-v="orange" aria-label="Orange" style="--c:#ff7a1a"></button>
+            <button role="radio" data-v="lime" aria-label="Lime" style="--c:#a3e635"></button>
+            <button role="radio" data-v="cyan" aria-label="Cyan" style="--c:#22d3ee"></button>
+            <button role="radio" data-v="pink" aria-label="Pink" style="--c:#ff5fa2"></button>
+          </div></div>
+        <div class="ctl"><div class="ctl-txt"><b>Size</b><span>Make everything bigger or smaller</span></div><div class="knob" data-pref="ui_scale" data-min="85" data-max="120" data-step="5" data-fmt="pct" role="slider" tabindex="0" aria-label="Interface size"><div class="knob-cap"><i></i></div><output></output></div></div>
+        <div class="ctl"><div class="ctl-txt"><b>Calm motion</b><span>Fewer, gentler animations</span></div><button class="rocker" data-pref="motion" data-on="calm" data-off="full" role="switch"><span>O</span><span>I</span></button></div>
+      </section>
+
+      <section class="bay" aria-labelledby="bHelp">
+        <h3 id="bHelp"><i></i>Help</h3>
+        <div class="ctl"><div class="ctl-txt"><b>Hover explainers</b><span>Little notes that follow your cursor</span></div><button class="rocker" data-pref="tips" role="switch"><span>O</span><span>I</span></button></div>
+        <div class="ctl"><div class="ctl-txt"><b>Explainer delay</b><span>How long to hover before one shows</span></div><div class="knob" data-pref="tip_delay" data-min="200" data-max="1500" data-step="100" data-fmt="sec" role="slider" tabindex="0" aria-label="Explainer delay"><div class="knob-cap"><i></i></div><output></output></div></div>
+        <button class="pushbtn" id="cpReplay"><svg class="i"><use href="#i-press"/></svg>Replay tutorial</button>
+      </section>
+
+      <section class="bay" aria-labelledby="bFiles">
+        <h3 id="bFiles"><i></i>Files</h3>
+        <div class="ctl col"><div class="ctl-txt"><b>Name ending</b><span>Added to pressed files' names</span></div>
+          <label class="tape"><input id="cpSuffix" maxlength="30" spellcheck="false" aria-label="Name ending"></label>
+          <span class="tape-eg" id="cpSuffixEg"></span></div>
+        <div class="ctl"><div class="ctl-txt"><b>Show folder when done</b><span>Opens it after a press run</span></div><button class="rocker" data-pref="open_when_done" role="switch"><span>O</span><span>I</span></button></div>
+        <div class="ctl"><div class="ctl-txt"><b>Previews</b><span>Thumbnails on the belt and the press</span></div><button class="rocker" data-pref="thumbs" role="switch"><span>O</span><span>I</span></button></div>
+        <div class="ctl"><div class="ctl-txt"><b>Double-check Clear</b><span>Clear asks "Sure?" first</span></div><button class="rocker" data-pref="confirm_clear" role="switch"><span>O</span><span>I</span></button></div>
+      </section>
+
+      <section class="bay" aria-labelledby="bUpd">
+        <h3 id="bUpd"><i></i>Updates</h3>
+        <div class="ctl"><div class="ctl-txt"><b>Check automatically</b><span>Shows an Update button when there's a new version</span></div><button class="rocker" data-pref="auto_update" role="switch"><span>O</span><span>I</span></button></div>
+        <div class="readout-plate"><span>Installed</span><b id="cpInstalled">dev</b></div>
+        <button class="pushbtn" id="cpCheck">Check now</button>
+        <p class="hint" id="cpCheckMsg" aria-live="polite"></p>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- first-run tutorial -->
+<div class="tour" id="tour" hidden>
+  <div class="tour-hole" id="tourHole"></div>
+  <div class="tour-card" id="tourCard" role="dialog" aria-modal="true" aria-labelledby="tourTitle" aria-describedby="tourText">
+    <div class="tour-top"><span class="tour-step" id="tourStep">1 / 7</span><div class="tour-dots" id="tourDots"></div></div>
+    <h2 id="tourTitle"></h2>
+    <p id="tourText"></p>
+    <div class="tour-btns">
+      <button class="tour-skip" id="tourSkip">Skip tour</button>
+      <button class="btn small" id="tourBack">Back</button>
+      <button class="btn small yellow" id="tourNext">Next</button>
+    </div>
+  </div>
+</div>
+
+<!-- hover explainer -->
+<div class="tip" id="tip" role="tooltip" aria-hidden="true"></div>
+
 <div class="scrim" id="scrim"></div>
 <aside class="drawer" id="drawer" aria-label="Share" aria-hidden="true" tabindex="-1">
   <header>
     <h2>SHARE</h2>
     <button class="iconbtn" id="drawerClose" aria-label="Close share"><svg class="i"><use href="#i-x"/></svg></button>
   </header>
-  <div class="body">
+  <div class="tabs" role="tablist" aria-label="Send or receive">
+    <button role="tab" id="tabSend" aria-selected="true" aria-controls="paneSend">Send</button>
+    <button role="tab" id="tabRecv" aria-selected="false" aria-controls="paneRecv">Receive</button>
+  </div>
+
+  <div class="body" id="paneSend" role="tabpanel" aria-labelledby="tabSend">
     <section>
       <h3>Files to send</h3>
       <div class="sendlist" id="sendList"></div>
@@ -185,16 +273,23 @@
     </section>
 
     <section>
-      <h3>Wi-Fi · phones and computers on this network</h3>
-      <button class="btn yellow wide" id="wifiToggle"><svg class="i"><use href="#i-wifi"/></svg><span>Start Wi-Fi sharing</span></button>
-      <div class="wifi">
-        <div class="qr off" id="qr">Start sharing to get a QR code</div>
-        <div>
-          <div><span class="status-dot" id="wifiDot"></span><span id="wifiState">Off</span></div>
-          <p class="hint" style="margin-top:6px">Scan the code or open the link on the same Wi-Fi. They can download these files and send files back. <span id="netHint">If Windows asks about network access, click Allow.</span></p>
-          <div class="linkbox"><input id="link" readonly placeholder="Link appears here" aria-label="Share link"><button class="iconbtn" id="copyLink" aria-label="Copy link" title="Copy link"><svg class="i"><use href="#i-copy"/></svg></button></div>
+      <h3>Share code · devices on this Wi-Fi</h3>
+      <button class="btn yellow wide" id="wifiToggle"><svg class="i"><use href="#i-wifi"/></svg><span>Get a share code</span></button>
+      <div class="codecard" id="codeCard" hidden>
+        <div class="codeside">
+          <div class="codelabel"><span class="status-dot on"></span>Share code</div>
+          <div class="bigcode" id="bigCode" aria-live="polite">000 000</div>
+          <p class="hint"><b>Another computer:</b> Condenser › Share › Receive, then type the code.</p>
+          <p class="hint"><b>A phone:</b> scan the QR code, or open <span class="addr" id="baseAddr"></span> and type the code.</p>
         </div>
+        <div class="qr" id="qr"></div>
       </div>
+      <div class="linkbox" id="linkRow" hidden><input id="link" readonly aria-label="Share link"><button class="iconbtn" id="copyLink" aria-label="Copy link" title="Copy link"><svg class="i"><use href="#i-copy"/></svg></button></div>
+      <p class="hint" style="margin-top:10px"><span id="netHint">If Windows asks about network access, click Allow.</span></p>
+    </section>
+
+    <section>
+      <h3>Files sent to you go to</h3>
       <div class="recv">
         <code id="recvDir" title=""></code>
         <button class="btn small" id="recvOpen">Open</button>
@@ -215,6 +310,29 @@
         <button class="btn" id="gdrive"><svg class="i"><use href="#i-cloud"/></svg><span>Google Drive</span></button>
       </div>
       <p class="hint" id="otherHint" style="margin-top:10px"></p>
+    </section>
+  </div>
+
+  <div class="body" id="paneRecv" role="tabpanel" aria-labelledby="tabRecv" hidden>
+    <section>
+      <h3>Type the code from the other device</h3>
+      <form class="codeform" id="recvForm" autocomplete="off">
+        <input id="recvCode" inputmode="numeric" maxlength="7" placeholder="000 000" aria-label="Share code" spellcheck="false">
+        <button class="btn yellow" id="recvFind" type="submit">Find</button>
+      </form>
+      <p class="hint" id="recvStatus" aria-live="polite" style="margin-top:10px">Both devices need to be on the same Wi-Fi.</p>
+    </section>
+
+    <section id="recvResult" hidden>
+      <div class="recvhead">
+        <h3 id="recvFrom">From</h3>
+        <button class="btn small yellow" id="recvAll"><svg class="i"><use href="#i-press"/></svg>Download all</button>
+      </div>
+      <div class="rgrid" id="recvGrid"></div>
+      <div class="recv" style="margin-top:12px">
+        <code id="recvDir2" title=""></code>
+        <button class="btn small" id="recvOpen2">Open folder</button>
+      </div>
     </section>
   </div>
 </aside>

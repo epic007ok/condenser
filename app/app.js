@@ -65,7 +65,8 @@ function unlockSound() {
     if (p && p.then) p.then(reset, () => { completeSound.muted = false; soundUnlocked = false; }); else reset();
   } catch (_) { completeSound.muted = false; }
 }
-function playComplete() {
+function playComplete(force) {
+  if (!force && S.prefs && !S.prefs.sound) return;
   try {
     completeSound.muted = false;
     completeSound.currentTime = 0;
@@ -86,13 +87,15 @@ function toast(msg, bad = false, ms = 4200) {
 /* ------------------------------------------------------------- settings */
 
 function targetRaw() { return $("target").value.trim(); }
-function targetValid() { const r = targetRaw(); return r === "" || /^\d+(\.\d+)?\s*(mb)?$/i.test(r) && parseFloat(r) > 0; }
-function targetBytes() { return targetValid() && targetRaw() ? parseFloat(targetRaw()) * MiB : 0; }
+function targetValid() { const r = targetRaw(); return r === "" || /^\d+(\.\d+)?\s*(kb|mb|gb)?$/i.test(r) && parseFloat(r) > 0; }
+function targetUnit() { const m = targetRaw().match(/(kb|mb|gb)$/i); return m ? m[1].toUpperCase() : $("unit").value; }
+function targetBytes() { return targetValid() && targetRaw() ? parseFloat(targetRaw()) * UNIT_BYTES[targetUnit()] : 0; }
 
 function readSettings() {
   const res = $("res").value;
   return {
     target_mb: targetRaw(),
+    target_unit: $("unit").value,
     level: S.level,
     speed: S.speed,
     codec: $("codec").value,
@@ -111,7 +114,8 @@ function syncTarget() {
   const ok = targetValid();
   $("targetBox").toggleAttribute("data-bad", !ok);
   const v = ok && targetRaw() ? String(parseFloat(targetRaw())) : "";
-  document.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", String(c.dataset.mb === v)));
+  const mb = $("unit").value === "MB" || v === "";
+  document.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", String(mb && c.dataset.mb === v)));
   return ok;
 }
 
@@ -134,7 +138,7 @@ function setOutDir(path) {
 
 let thumbBusy = false;
 async function pumpThumbs() {
-  if (thumbBusy || !api) return;
+  if (thumbBusy || !api || !S.prefs.thumbs) return;
   thumbBusy = true;
   try {
     for (;;) {
@@ -147,7 +151,7 @@ async function pumpThumbs() {
   } finally { thumbBusy = false; }
 }
 function paintThumb(id) {
-  const url = S.thumbs[id];
+  const url = S.prefs.thumbs ? S.thumbs[id] : null;
   document.querySelectorAll(`.item[data-id="${id}"] .thumb`).forEach((t) => {
     t.style.backgroundImage = url ? `url("${url}")` : "";
     t.classList.toggle("has-img", !!url);
@@ -219,7 +223,9 @@ function fillItem(li, j, where) {
     btn.onclick = (e) => { e.stopPropagation(); api.reveal(j.id); };
     btn.disabled = false;
   }
-  if (S.thumbs[j.id]) { th.style.backgroundImage = `url("${S.thumbs[j.id]}")`; th.classList.add("has-img"); }
+  const tu = S.prefs.thumbs ? S.thumbs[j.id] : null;
+  th.style.backgroundImage = tu ? `url("${tu}")` : "";
+  th.classList.toggle("has-img", !!tu);
 }
 
 function syncList(ul, jobs, where) {
@@ -378,7 +384,7 @@ function renderStage() {
   const slabH = Math.max(5, Math.round(ratio * maxH));
   slab.style.opacity = "1";
   slab.style.setProperty("--gap", (3 + 13 * ratio).toFixed(1) + "px");
-  const img = S.thumbs[j.id];
+  const img = S.prefs.thumbs ? S.thumbs[j.id] : null;
   slab.classList.toggle("has-img", !!img);
   if (img) slab.style.setProperty("--img", `url("${img}")`); else slab.style.removeProperty("--img");
   const thin = slabH < 46;
@@ -433,7 +439,7 @@ async function press() {
     await api.cancel();
     return;
   }
-  if (!syncTarget()) { toast("Type a number of MB for the target, like 25.", true); $("target").focus(); return; }
+  if (!syncTarget()) { toast("Type a number for the target, like 25.", true); $("target").focus(); return; }
   unlockSound();
   const r = await api.start(readSettings());
   if (!r || r.error) { toast((r && r.error) || "Couldn't start.", true); return; }
@@ -454,7 +460,7 @@ function renderQR(rows) {
   const q = $("qr");
   if (!rows) {
     q.className = "qr off";
-    q.textContent = S.shareOn ? "QR code unavailable, use the link" : "Start sharing to get a QR code";
+    q.textContent = S.shareOn ? "QR code unavailable, use the link" : "";
     return;
   }
   const n = rows.length;
@@ -480,15 +486,15 @@ function renderShare(st) {
     row.append(el("b", null, f.name), el("span", null, fmt(f.size)), rm);
     list.append(row);
   }
-  $("wifiToggle").lastElementChild.textContent = st.on ? "Stop Wi-Fi sharing" : "Start Wi-Fi sharing";
+  $("wifiToggle").lastElementChild.textContent = st.on ? "Stop sharing" : "Get a share code";
   $("wifiToggle").classList.toggle("yellow", !st.on);
-  $("wifiDot").classList.toggle("on", st.on);
-  $("wifiState").textContent = st.on ? "On · anyone with the link on this network can connect" : "Off";
+  $("codeCard").hidden = !st.on;
+  $("linkRow").hidden = !st.on;
+  $("bigCode").textContent = st.code || "";
+  $("baseAddr").textContent = (st.base || "").replace(/^http:\/\//, "");
   $("link").value = st.url || "";
-  $("copyLink").disabled = !st.on;
   renderQR(st.on ? st.qr : null);
-  $("recvDir").textContent = st.receive_dir;
-  $("recvDir").title = st.receive_dir;
+  for (const id of ["recvDir", "recvDir2"]) { $(id).textContent = st.receive_dir; $(id).title = st.receive_dir; }
   $("autoAdd").checked = st.auto_add;
   $("gdrive").lastElementChild.textContent = st.gdrive ? "Copy to Google Drive" : "Upload to Google Drive";
 }
@@ -517,6 +523,445 @@ function logLine(msg) {
   log.prepend(el("div", null, `${t}  ${msg}`));
   while (log.children.length > 150) log.lastChild.remove();
 }
+
+/* -------------------------------------------------------------- receive */
+
+function setTab(which) {
+  const send = which === "send";
+  $("tabSend").setAttribute("aria-selected", String(send));
+  $("tabRecv").setAttribute("aria-selected", String(!send));
+  $("paneSend").hidden = !send;
+  $("paneRecv").hidden = send;
+  if (!send) setTimeout(() => $("recvCode").focus(), 50);
+}
+
+function tidyCode(input) {
+  const d = input.value.replace(/\D/g, "").slice(0, 6);
+  input.value = d.length > 3 ? d.slice(0, 3) + " " + d.slice(3) : d;
+  return d;
+}
+
+async function findCode() {
+  const code = tidyCode($("recvCode"));
+  $("recvCode").classList.remove("bad");
+  if (code.length !== 6) { $("recvStatus").textContent = "The code has 6 digits."; $("recvCode").classList.add("bad"); return; }
+  $("recvFind").disabled = true;
+  $("recvStatus").textContent = "Looking for that code on this Wi-Fi…";
+  const r = await api.receive_find(code);
+  $("recvFind").disabled = false;
+  if (r.error) {
+    $("recvStatus").textContent = r.error;
+    $("recvCode").classList.add("bad");
+    return;
+  }
+  $("recvStatus").textContent = `Connected to ${r.host}.`;
+  renderRecv(r);
+}
+
+function renderRecv(r) {
+  S.recv = r;
+  $("recvResult").hidden = false;
+  $("recvFrom").textContent = `From ${r.host} · ${r.files.length} file${r.files.length === 1 ? "" : "s"}`;
+  $("recvAll").hidden = r.files.length < 2;
+  const grid = $("recvGrid");
+  grid.replaceChildren();
+  if (!r.files.length) grid.append(el("p", "hint", "Nothing is shared yet. Ask them to add files, then press Find again."));
+  for (const f of r.files) {
+    const card = el("div", "rcard");
+    card.dataset.id = f.id;
+    const pic = el("div", "pic");
+    if (f.thumb) pic.style.backgroundImage = `url("${f.thumb}")`;
+    else pic.append(icon(KIND_ICON[f.kind] || "i-file"));
+    if (f.kind === "Video") pic.append(el("span", "tag", "VIDEO"));
+    const meta = el("div", "meta");
+    const b = el("b", null, f.name);
+    b.title = f.name;
+    const btn = el("button", "btn small");
+    btn.append(icon("i-press"), document.createTextNode("Download"));
+    btn.onclick = () => (card.dataset.path ? api.receive_reveal(card.dataset.path) : downloadIds([f.id]));
+    meta.append(b, el("span", "sz", fmt(f.size)), btn);
+    card.append(pic, meta);
+    grid.append(card);
+  }
+}
+
+function downloadIds(ids) {
+  ids = ids.filter((id) => { const c = recvCard(id); return c && !c.dataset.path && !c.classList.contains("working"); });
+  if (!ids.length) return;
+  ids.forEach((id) => setRecvCard(id, { state: "working", frac: 0 }));
+  api.receive_download(ids);
+}
+
+function recvCard(id) { return $("recvGrid").querySelector(`.rcard[data-id="${id}"]`); }
+
+function setRecvCard(id, e) {
+  const card = recvCard(id);
+  if (!card) return;
+  const meta = card.querySelector(".meta");
+  meta.querySelector(".err")?.remove();
+  let bar = meta.querySelector(".bar");
+  const btn = meta.querySelector(".btn");
+  card.classList.toggle("working", e.state === "working");
+  if (e.state === "working") {
+    if (!bar) { bar = el("div", "bar"); bar.append(el("i")); meta.append(bar); }
+    btn.hidden = true;
+    bar.firstChild.style.width = `${Math.round((e.frac || 0) * 100)}%`;
+    return;
+  }
+  bar?.remove();
+  btn.hidden = false;
+  if (e.state === "done") {
+    card.classList.add("done");
+    card.dataset.path = e.path;
+    btn.replaceChildren(icon("i-open"), document.createTextNode("Show"));
+  } else {
+    meta.append(el("span", "err", "Failed: " + (e.message || "try again")));
+  }
+}
+
+/* --------------------------------------------------------------- update */
+
+async function checkUpdate() {
+  try {
+    const u = await api.check_update();
+    if (u.available) showUpdate(u);
+  } catch (_) {}
+}
+function showUpdate(u) {
+  {
+    S.update = u;
+    $("updateText").textContent = `Update to ${u.latest}`;
+    $("updateBtn").title = `You have ${u.current}. Click to install ${u.latest}; Condenser restarts by itself.`;
+    $("updateBtn").hidden = false;
+  }
+}
+
+async function installUpdate() {
+  $("updateBtn").disabled = true;
+  $("updateText").textContent = "Updating…";
+  const r = await api.install_update();
+  if (r.error) {
+    toast(r.error, true, 7000);
+    $("updateBtn").disabled = false;
+    $("updateText").textContent = `Update to ${S.update.latest}`;
+  }
+}
+
+/* ---------------------------------------------------------------- prefs */
+
+const PREF_DEFAULTS = {
+  sound: true, volume: 70, accent: "yellow", ui_scale: 100, motion: "full",
+  tips: true, tip_delay: 600, suffix: "_condensed", open_when_done: false,
+  thumbs: true, confirm_clear: true, auto_update: true, guide_done: false,
+};
+const ACCENTS = {
+  yellow: ["#ffc400", "#ffd23f", "#2b2a22", "#343225", "rgba(255,196,0,.2)"],
+  orange: ["#ff7a1a", "#ff9447", "#2d2620", "#382d24", "rgba(255,122,26,.22)"],
+  lime: ["#a3e635", "#bbf05f", "#262a20", "#2e3424", "rgba(163,230,53,.2)"],
+  cyan: ["#22d3ee", "#5fe0f3", "#1f292b", "#243336", "rgba(34,211,238,.2)"],
+  pink: ["#ff5fa2", "#ff85b8", "#2c2227", "#372a30", "rgba(255,95,162,.22)"],
+};
+S.prefs = { ...PREF_DEFAULTS };
+
+function applyPrefs() {
+  const p = S.prefs, root = document.documentElement.style;
+  const a = ACCENTS[p.accent] || ACCENTS.yellow;
+  root.setProperty("--yellow", a[0]); root.setProperty("--yellow-hi", a[1]);
+  root.setProperty("--yellow-tint", a[2]); root.setProperty("--yellow-tint-hi", a[3]); root.setProperty("--yellow-glow", a[4]);
+  document.documentElement.style.zoom = p.ui_scale === 100 ? "" : String(p.ui_scale / 100);
+  document.body.classList.toggle("calm", p.motion === "calm");
+  completeSound.volume = Math.max(0, Math.min(1, p.volume / 100));
+}
+let prefT;
+function setPref(k, v) {
+  S.prefs[k] = v;
+  applyPrefs();
+  clearTimeout(prefT);
+  prefT = setTimeout(() => api && api.save_settings({ prefs: S.prefs }), 250);
+}
+
+/* ------------------------------------------------------- control panel */
+
+const KNOB_SWEEP = 270;
+function knobFmt(k, v) { return k.dataset.fmt === "sec" ? (v / 1000).toFixed(1) + " s" : v + "%"; }
+function paintKnob(k) {
+  const min = +k.dataset.min, max = +k.dataset.max, v = S.prefs[k.dataset.pref];
+  const f = (v - min) / (max - min);
+  const cap = k.querySelector(".knob-cap");
+  cap.style.setProperty("--a", (-135 + f * KNOB_SWEEP).toFixed(1) + "deg");
+  cap.style.setProperty("--sweep", (f * KNOB_SWEEP).toFixed(1) + "deg");
+  k.querySelector("output").textContent = knobFmt(k, v);
+  k.setAttribute("aria-valuemin", min); k.setAttribute("aria-valuemax", max);
+  k.setAttribute("aria-valuenow", v); k.setAttribute("aria-valuetext", knobFmt(k, v));
+}
+function turnKnob(k, v) {
+  const min = +k.dataset.min, max = +k.dataset.max, step = +k.dataset.step;
+  v = Math.max(min, Math.min(max, Math.round(v / step) * step));
+  if (v === S.prefs[k.dataset.pref]) return;
+  setPref(k.dataset.pref, v);
+  paintKnob(k);
+}
+function wireKnob(k) {
+  const step = () => +k.dataset.step;
+  let startY = 0, startV = 0;
+  k.addEventListener("pointerdown", (e) => {
+    k.setPointerCapture(e.pointerId); k.focus();
+    startY = e.clientY; startV = S.prefs[k.dataset.pref];
+  });
+  k.addEventListener("pointermove", (e) => {
+    if (!k.hasPointerCapture(e.pointerId)) return;
+    const range = +k.dataset.max - +k.dataset.min;
+    turnKnob(k, startV + ((startY - e.clientY) / 160) * range);   // 160 px of drag = full turn
+  });
+  k.addEventListener("wheel", (e) => { e.preventDefault(); turnKnob(k, S.prefs[k.dataset.pref] + (e.deltaY < 0 ? step() : -step())); }, { passive: false });
+  k.addEventListener("keydown", (e) => {
+    const v = S.prefs[k.dataset.pref];
+    const map = { ArrowUp: v + step(), ArrowRight: v + step(), ArrowDown: v - step(), ArrowLeft: v - step(),
+      PageUp: v + step() * 3, PageDown: v - step() * 3, Home: +k.dataset.min, End: +k.dataset.max };
+    if (e.key in map) { e.preventDefault(); turnKnob(k, map[e.key]); }
+  });
+}
+function paintRocker(r) {
+  const v = S.prefs[r.dataset.pref];
+  const on = r.dataset.on ? v === r.dataset.on : !!v;
+  r.setAttribute("aria-checked", String(on));
+}
+function suffixExample() {
+  const sfx = $("cpSuffix").value.replace(/[<>:"/\\|?*\x00-\x1f]/g, "").trim() || PREF_DEFAULTS.suffix;
+  $("cpSuffixEg").replaceChildren(document.createTextNode("Like "), el("b", null, `holiday${sfx}.mp4`));
+  return sfx;
+}
+function paintPanel() {
+  document.querySelectorAll(".cpanel .rocker").forEach(paintRocker);
+  document.querySelectorAll(".cpanel .knob").forEach(paintKnob);
+  document.querySelectorAll(".lamps button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.v === S.prefs.accent)));
+  $("cpSuffix").value = S.prefs.suffix;
+  suffixExample();
+}
+let cpReturn = null;
+function openPanel() {
+  cpReturn = document.activeElement;
+  paintPanel();
+  $("cpVeil").hidden = false;
+  requestAnimationFrame(() => $("cpVeil").classList.add("on"));
+  $("cpanel").focus({ preventScroll: true });
+}
+function closePanel() {
+  $("cpVeil").classList.remove("on");
+  setTimeout(() => { $("cpVeil").hidden = true; }, S.prefs.motion === "calm" ? 0 : 200);
+  (cpReturn || $("settingsBtn")).focus?.();
+}
+function wirePanel() {
+  $("settingsBtn").onclick = openPanel;
+  $("cpClose").onclick = closePanel;
+  $("cpVeil").addEventListener("mousedown", (e) => { if (e.target === $("cpVeil")) closePanel(); });
+  document.querySelectorAll(".cpanel .rocker").forEach((r) => {
+    r.onclick = () => {
+      const on = r.getAttribute("aria-checked") !== "true";
+      setPref(r.dataset.pref, r.dataset.on ? (on ? r.dataset.on : r.dataset.off) : on);
+      paintRocker(r);
+      if (r.dataset.pref === "thumbs") { renderAll(); renderStage(); if (on) pumpThumbs(); }
+      if (r.dataset.pref === "auto_update" && on) checkUpdate();
+    };
+  });
+  document.querySelectorAll(".cpanel .knob").forEach(wireKnob);
+  const lamps = [...document.querySelectorAll(".lamps button")];
+  lamps.forEach((b, i) => {
+    b.onclick = () => { setPref("accent", b.dataset.v); paintPanel(); };
+    b.onkeydown = (e) => {
+      const d = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+      if (d) { e.preventDefault(); const n = lamps[(i + d + lamps.length) % lamps.length]; n.click(); n.focus(); }
+    };
+  });
+  $("cpSuffix").oninput = () => { setPref("suffix", suffixExample()); };
+  $("cpTestSound").onclick = () => { if (!S.prefs.sound) toast("The finish sound is switched off."); else playComplete(true); };
+  $("cpReplay").onclick = () => { closePanel(); setTimeout(() => startTour(), 220); };
+  $("cpCheck").onclick = async () => {
+    $("cpCheckMsg").textContent = "Checking…";
+    const u = await api.check_update();
+    if (u.available) { showUpdate(u); $("cpCheckMsg").textContent = `Version ${u.latest} is ready. Use the Update button at the bottom.`; }
+    else if (u.offline) $("cpCheckMsg").textContent = "Couldn't reach GitHub. Check your internet connection.";
+    else if (u.current === "dev") $("cpCheckMsg").textContent = "This copy runs from source, so it doesn't update itself.";
+    else $("cpCheckMsg").textContent = `You're up to date (${u.current}).`;
+  };
+  $("cpanel").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.stopPropagation(); closePanel(); }
+    if (e.key === "Tab") {   // keep focus inside the panel
+      const f = [...$("cpanel").querySelectorAll("button, [tabindex='0'], input")].filter((x) => !x.disabled && x.offsetParent);
+      if (!f.length) return;
+      if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
+      else if (!e.shiftKey && document.activeElement === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+    }
+  });
+}
+
+/* -------------------------------------------------------------- tutorial */
+
+const TOUR = [
+  { t: "Welcome to Condenser", x: "It shrinks videos, photos and music so they fit anywhere you need to send them. This tour takes about 30 seconds." },
+  { sel: [".grp.target"], t: "Pick a size limit", x: "Type a size, or tap a common one like 25. Switch between KB, MB and GB with the unit button. Off just makes files smaller." },
+  { sel: ["#level", "#speed"], t: "Pressure and speed", x: "Pressure trades size for quality. Instant uses your graphics chip and finishes in seconds; Best quality takes longer." },
+  { sel: [".col.waiting"], t: "Load the belt", x: "Drop files anywhere on the window, or use Add files. Videos, photos, audio and anything else, up to 5,000 MB each." },
+  { sel: ["#go"], t: "Press", x: "Finished files land in Done, saved next to the originals with a name ending. Your originals are never touched." },
+  { sel: ["#share"], t: "Share by code", x: "Get a 6-digit code. Phones scan the QR code; another computer types the code in Share › Receive." },
+  { sel: ["#settingsBtn"], t: "Make it yours", x: "Sounds, colours, these explainers and this tutorial live in Settings. Hover over any button for a moment to see what it does." },
+];
+const T = { i: 0, on: false, ret: null };
+
+function tourRect(step) {
+  if (!step.sel) return null;
+  const rs = step.sel.map((s) => document.querySelector(s)?.getBoundingClientRect()).filter((r) => r && r.width);
+  if (!rs.length) return null;
+  const l = Math.min(...rs.map((r) => r.left)), t = Math.min(...rs.map((r) => r.top));
+  const r = Math.max(...rs.map((r) => r.right)), b = Math.max(...rs.map((r) => r.bottom));
+  return { left: l, top: t, width: r - l, height: b - t };
+}
+function placeTour() {
+  const step = TOUR[T.i], hole = $("tourHole"), card = $("tourCard");
+  const vw = window.innerWidth, vh = window.innerHeight, pad = 8;
+  const r = tourRect(step);
+  if (r) {
+    Object.assign(hole.style, { left: r.left - pad + "px", top: r.top - pad + "px", width: r.width + pad * 2 + "px", height: r.height + pad * 2 + "px", borderRadius: "10px" });
+  } else {
+    Object.assign(hole.style, { left: vw / 2 + "px", top: vh / 2 + "px", width: "0px", height: "0px", borderRadius: "50%" });
+  }
+  const cw = card.offsetWidth, ch = card.offsetHeight, gap = 18;
+  let x, y;
+  if (!r) { x = (vw - cw) / 2; y = (vh - ch) / 2; }
+  else if (r.top + r.height + pad + gap + ch < vh - 12) { x = r.left + r.width / 2 - cw / 2; y = r.top + r.height + pad + gap; }
+  else if (r.top - pad - gap - ch > 12) { x = r.left + r.width / 2 - cw / 2; y = r.top - pad - gap - ch; }
+  else if (r.left + r.width + pad + gap + cw < vw - 12) { x = r.left + r.width + pad + gap; y = r.top + r.height / 2 - ch / 2; }
+  else { x = r.left - pad - gap - cw; y = r.top + r.height / 2 - ch / 2; }
+  card.style.left = Math.max(12, Math.min(vw - cw - 12, x)) + "px";
+  card.style.top = Math.max(12, Math.min(vh - ch - 12, y)) + "px";
+}
+function showTourStep(i) {
+  T.i = Math.max(0, Math.min(TOUR.length - 1, i));
+  const step = TOUR[T.i];
+  $("tourStep").textContent = `${T.i + 1} / ${TOUR.length}`;
+  $("tourTitle").textContent = step.t;
+  $("tourText").textContent = step.x;
+  $("tourBack").hidden = T.i === 0;
+  $("tourNext").textContent = T.i === TOUR.length - 1 ? "Done" : T.i === 0 ? "Show me" : "Next";
+  $("tourDots").replaceChildren(...TOUR.map((_, n) => el("i", n === T.i ? "on" : null)));
+  placeTour();
+  $("tourNext").focus({ preventScroll: true });
+}
+function startTour() {
+  if (S.drawer) closeDrawer();
+  hideTip();
+  T.on = true; T.ret = document.activeElement;
+  $("tour").hidden = false;
+  showTourStep(0);
+}
+function endTour() {
+  T.on = false;
+  $("tour").hidden = true;
+  if (!S.prefs.guide_done) setPref("guide_done", true);
+  T.ret?.focus?.();
+}
+function wireTour() {
+  $("tourNext").onclick = () => (T.i === TOUR.length - 1 ? endTour() : showTourStep(T.i + 1));
+  $("tourBack").onclick = () => showTourStep(T.i - 1);
+  $("tourSkip").onclick = endTour;
+  $("tour").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.stopPropagation(); endTour(); }
+    else if (e.key === "ArrowRight") $("tourNext").click();
+    else if (e.key === "ArrowLeft" && T.i > 0) showTourStep(T.i - 1);
+    else if (e.key === "Tab") {
+      const f = ["tourSkip", "tourBack", "tourNext"].map($).filter((b) => !b.hidden);
+      const i = f.indexOf(document.activeElement);
+      e.preventDefault(); f[(i + (e.shiftKey ? -1 : 1) + f.length) % f.length].focus();
+    }
+  });
+  window.addEventListener("resize", () => T.on && placeTour());
+}
+
+/* ------------------------------------------------------- hover explainers */
+
+const TIPS = {
+  "#targetBox": "Videos and photos are pressed to land just under this size. Leave it Off to just make them smaller.",
+  "#unit": "Switch the target between KB, MB and GB.",
+  '.chip[data-mb="10"]': "10 MB: Discord without Nitro",
+  '.chip[data-mb="25"]': "25 MB: most email attachments",
+  '.chip[data-mb="50"]': "50 MB: Discord Nitro Basic",
+  '.chip[data-mb="100"]': "100 MB: big uploads that still send quickly",
+  '.chip[data-mb="500"]': "500 MB: Discord Nitro",
+  '.chip[data-mb=""]': "No limit. Files just get smaller, using Pressure.",
+  '#level [data-v="Light"]': "Best quality, smaller savings",
+  '#level [data-v="Balanced"]': "Good quality, big savings",
+  '#level [data-v="Maximum"]': "Smallest files, some visible quality loss",
+  '#speed [data-v="instant"]': "One fast pass on your graphics chip. Seconds, not minutes.",
+  '#speed [data-v="best"]': "Two careful passes on the processor. A bit sharper, much slower.",
+  "#codec": "H.264 plays on everything. H.265 is smaller, but some older devices can't play it.",
+  "#res": "Auto lowers the resolution only when that's needed to hit the target.",
+  "#imgfmt": "Auto keeps photos as JPEG and screenshots as PNG. WebP and AVIF are smaller, but not every app opens them.",
+  ".switch:has(#fps)": "60 fps video takes a lot of space. Capping at 30 saves plenty and still looks smooth.",
+  "#outdir": "Where pressed files go. Normally right next to the originals.",
+  "#add": "Add files to the belt (Ctrl+O)",
+  "#addFolder": "Add every video, photo and song in a folder",
+  "#share": "Send files to phones and computers on your Wi-Fi, by code",
+  "#clear": "Empty the belt. Your files stay where they are.",
+  "#go": "Press everything waiting on the belt",
+  "#settingsBtn": "Settings: sounds, colours, explainers, the tutorial and updates",
+  "#wifiToggle": "Make a 6-digit code that lets devices on this Wi-Fi see these files",
+  "#recvAll": "Download every file into your Received folder",
+  "#gdrive": "Copy the files into Google Drive, or open Drive in your browser",
+};
+const TIP = { el: null, timer: 0, x: 0, y: 0, cx: 0, cy: 0, raf: 0, on: false };
+
+function tipTarget(node) {
+  const t = node?.closest?.("[data-tip], [title]");
+  return t && !t.disabled && (t.dataset.tip || t.title) ? t : null;
+}
+function hideTip() {
+  clearTimeout(TIP.timer);
+  TIP.on = false; TIP.el = null;
+  $("tip").classList.remove("on");
+  cancelAnimationFrame(TIP.raf); TIP.raf = 0;
+}
+function tipFrame() {
+  const tip = $("tip");
+  const w = tip.offsetWidth, h = tip.offsetHeight, vw = window.innerWidth, vh = window.innerHeight;
+  let tx = TIP.x + 16, ty = TIP.y + 20;
+  if (tx + w > vw - 8) tx = TIP.x - w - 12;
+  if (ty + h > vh - 8) ty = TIP.y - h - 12;
+  const calm = S.prefs.motion === "calm" || matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const k = calm ? 1 : 0.2;   // ease toward the cursor: it trails, then settles
+  TIP.cx += (tx - TIP.cx) * k; TIP.cy += (ty - TIP.cy) * k;
+  tip.style.transform = `translate3d(${TIP.cx.toFixed(1)}px, ${TIP.cy.toFixed(1)}px, 0)`;
+  TIP.raf = TIP.on && (Math.abs(tx - TIP.cx) > 0.3 || Math.abs(ty - TIP.cy) > 0.3) ? requestAnimationFrame(tipFrame) : 0;
+}
+function kickTip() { if (TIP.on && !TIP.raf) TIP.raf = requestAnimationFrame(tipFrame); }
+function wireTips() {
+  for (const [sel, text] of Object.entries(TIPS)) document.querySelectorAll(sel).forEach((n) => { n.dataset.tip = text; });
+  document.addEventListener("mouseover", (e) => {
+    if (!S.prefs.tips || T.on) return;
+    const t = tipTarget(e.target);
+    if (t === TIP.el) return;
+    hideTip();
+    if (!t) return;
+    if (t.title) { t.dataset.tip = t.title; t.removeAttribute("title"); }   // ours instead of the browser's
+    TIP.el = t;
+    TIP.timer = setTimeout(() => {
+      if (TIP.el !== t) return;
+      $("tip").textContent = t.dataset.tip;
+      TIP.on = true;
+      const w = $("tip").offsetWidth;
+      TIP.cx = Math.min(TIP.x + 16, window.innerWidth - w - 8); TIP.cy = TIP.y + 20;
+      tipFrame();
+      $("tip").classList.add("on");
+    }, S.prefs.tip_delay);
+  });
+  document.addEventListener("mousemove", (e) => { TIP.x = e.clientX; TIP.y = e.clientY; kickTip(); }, { passive: true });
+  for (const ev of ["mousedown", "wheel", "keydown", "blur"]) window.addEventListener(ev, hideTip, { passive: true });
+  document.addEventListener("mouseleave", hideTip);
+}
+
+/* ------------------------------------------------------------- target unit */
+
+const UNIT_BYTES = { KB: 1024, MB: MiB, GB: 1024 * MiB };
+function setUnit(u) { if (UNIT_BYTES[u]) $("unit").value = u; }
 
 /* --------------------------------------------------------------- events */
 
@@ -553,6 +998,7 @@ const H = {
     if (e.failed) msg += ` ${e.failed} failed, see the Done column.`;
     toast(msg, !!e.failed && !e.done, 6000);
     if (!e.cancelled && e.done) playComplete();
+    if (!e.cancelled && e.done && S.prefs.open_when_done) api.reveal_outputs();
   },
   dropped(e) {
     if (S.drawer) api.share_add_paths(e.paths).then(renderShare);
@@ -561,15 +1007,32 @@ const H = {
   "jobs-added"(e) { e.jobs.forEach(upsert); renderAll(); pumpThumbs(); },
   "share-log"(e) { logLine(e.msg); },
   "share-hint"(e) { $("otherHint").textContent = e.msg; },
+  recv(e) { setRecvCard(e.id, e); },
+  update(e) {
+    if (e.stage === "download") $("updateText").textContent = `Downloading ${Math.round(e.frac * 100)}%`;
+    else if (e.stage === "unpack") $("updateText").textContent = "Installing…";
+    else if (e.stage === "restart") $("updateText").textContent = "Restarting…";
+    else if (e.stage === "error") {
+      toast(`Couldn't update: ${e.message}`, true, 8000);
+      $("updateBtn").disabled = false;
+      $("updateText").textContent = `Update to ${S.update ? S.update.latest : ""}`;
+    }
+  },
 };
 window.condenser = { onEvent: (e) => (H[e.type] || (() => {}))(e) };
 
 /* ----------------------------------------------------------------- wire */
 
 function wire() {
-  $("target").addEventListener("input", () => { syncTarget(); renderStage(); saveSoon(); });
+  $("target").addEventListener("input", () => {
+    const m = $("target").value.match(/^\s*(\d+(?:\.\d+)?)\s*(kb|mb|gb)\s*$/i);   // typed "2gb": move the unit over
+    if (m) { $("target").value = m[1]; setUnit(m[2].toUpperCase()); }
+    syncTarget(); renderStage(); saveSoon();
+  });
+  $("unit").addEventListener("change", () => { syncTarget(); renderStage(); saveSoon(); });
   document.querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => {
     $("target").value = c.dataset.mb;
+    if (c.dataset.mb) setUnit("MB");
     syncTarget(); renderStage(); saveSoon();
   }));
   document.querySelectorAll("#level button").forEach((b) => b.addEventListener("click", () => { setLevel(b.dataset.v); renderStage(); saveSoon(); }));
@@ -592,6 +1055,14 @@ function wire() {
   $("addFolder").onclick = async () => handleAdded(await api.pick_folder());
   $("clear").onclick = async () => {
     if (S.running || !S.jobs.length) return;
+    const b = $("clear");
+    clearTimeout(b._t);
+    if (S.prefs.confirm_clear && !b.classList.contains("sure")) {
+      b.classList.add("sure"); b.textContent = "Sure?";
+      b._t = setTimeout(() => { b.classList.remove("sure"); b.textContent = "Clear"; }, 3000);
+      return;
+    }
+    b.classList.remove("sure"); b.textContent = "Clear";
     await api.clear();
     S.jobs = []; S.sel.clear(); S.focus = null; S.prog = {}; S.doneAt = {};
     renderAll();
@@ -628,6 +1099,16 @@ function wire() {
     renderShare(await api.share_toggle());
     $("wifiToggle").disabled = false;
   };
+  $("tabSend").onclick = () => setTab("send");
+  $("tabRecv").onclick = () => setTab("recv");
+  for (const t of ["tabSend", "tabRecv"]) $(t).onkeydown = (e) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") { const o = t === "tabSend" ? "recv" : "send"; setTab(o); $(o === "send" ? "tabSend" : "tabRecv").focus(); }
+  };
+  $("recvCode").oninput = () => { $("recvCode").classList.remove("bad"); if (tidyCode($("recvCode")).length === 6) findCode(); };
+  $("recvForm").onsubmit = (e) => { e.preventDefault(); findCode(); };
+  $("recvAll").onclick = () => downloadIds((S.recv?.files || []).map((f) => f.id));
+  $("recvOpen2").onclick = () => api.open_received();
+  $("updateBtn").onclick = installUpdate;
   $("copyLink").onclick = async () => toast((await api.copy($("link").value)) ? "Link copied." : "Couldn't copy the link.");
   $("recvOpen").onclick = () => api.open_received();
   $("recvChange").onclick = async () => renderShare(await api.change_received());
@@ -637,6 +1118,7 @@ function wire() {
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && S.drawer) closeDrawer();
+    if ((e.ctrlKey || e.metaKey) && e.key === "," && !T.on) { e.preventDefault(); openPanel(); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o" && !S.running) { e.preventDefault(); add(); }
   });
 
@@ -689,10 +1171,24 @@ async function init() {
   S.jobs.forEach((j) => S.seen.add("wait" + j.id));
   renderAll();
   pumpThumbs();
+  setUnit(s.target_unit || "MB");
+  syncTarget();
+  S.prefs = { ...PREF_DEFAULTS, ...(s.prefs || {}) };
+  applyPrefs();
+  $("cpVersion").textContent = `CONDENSER ${st.version || "dev"}`;
+  $("cpInstalled").textContent = st.version || "dev";
+  renderAll(); renderStage();
+  pumpThumbs();
+  if (!S.prefs.guide_done) setTimeout(startTour, 600);
+  setTimeout(() => S.prefs.auto_update && checkUpdate(), 4000);
+  setInterval(() => S.prefs.auto_update && checkUpdate(), 6 * 3600 * 1000);
   if (!st.ffmpeg) toast("ffmpeg is missing, so videos and audio can't be pressed. Photos and other files still work.", true, 10000);
 }
 
 wire();
+wirePanel();
+wireTour();
+wireTips();
 setLevel("Balanced");
 setSpeed("instant");
 renderStage();

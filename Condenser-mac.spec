@@ -18,9 +18,11 @@ shutil.copy2(ff_src, ff)
 os.chmod(ff, os.stat(ff).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 datas = [(os.path.join(HERE, "app"), "app"), (os.path.join(HERE, "condenser.icns"), ".")]
+if os.path.exists(os.path.join(HERE, "build_info.json")):
+    datas.append((os.path.join(HERE, "build_info.json"), "."))
 binaries = [(ff, ".")]
-hiddenimports = ["qrcode", "AppKit", "Foundation", "WebKit", "PyObjCTools.AppHelper"]
-for pkg in ("webview", "pillow_heif"):
+hiddenimports = ["qrcode", "AppKit", "Foundation", "WebKit", "PyObjCTools.AppHelper", "certifi"]
+for pkg in ("webview", "pillow_heif", "certifi"):
     try:
         __import__(pkg)
     except ImportError:
@@ -49,7 +51,7 @@ app = BUNDLE(
     bundle_identifier="app.condenser.mac",
     info_plist={
         "CFBundleDisplayName": "Condenser",
-        "CFBundleShortVersionString": "2.0",
+        "CFBundleShortVersionString": os.environ.get("CONDENSER_VERSION", "2.0"),
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": "11.0",
         "NSLocalNetworkUsageDescription": "Condenser shares files with phones and computers on your Wi-Fi.",
