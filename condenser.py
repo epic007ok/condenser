@@ -89,11 +89,21 @@ LEVELS = {
 SPEEDS = ("instant", "best")
 UNITS = {"KB": 1 / 1024, "MB": 1, "GB": 1024}   # target size units, as MB
 PREF_DEFAULTS = {
-    "sound": True, "volume": 70, "accent": "yellow", "ui_scale": 100, "motion": "full",
+    "sound": True, "volume": 70, "accent": "theme", "ui_scale": 100, "motion": "full",
     "tips": True, "tip_delay": 600, "suffix": "_condensed", "open_when_done": False,
     "thumbs": True, "confirm_clear": True, "auto_update": True, "guide_done": False,
+    "theme": "foundry", "context_menu": True, "motion_previews": True,
 }
-ACCENTS = ("yellow", "orange", "lime", "cyan", "pink")
+ACCENTS = ("theme", "yellow", "orange", "lime", "cyan", "pink")
+# theme -> (window background, title bar, title text, dark). The page has the full palettes
+THEME_CHROME = {
+    "foundry": ("#24272b", "#1a1c1f", "#f1efe8", True), "midnight": ("#10172e", "#0a0f1f", "#e9efff", True),
+    "synthwave": ("#1c0d30", "#13081f", "#fde9ff", True), "blueprint": ("#0f3a66", "#0b2b4c", "#f3f8ff", True),
+    "toxic": ("#0c110a", "#060905", "#ecffe2", True), "copper": ("#22170f", "#181009", "#fff0e4", True),
+    "carbon": ("#070707", "#000000", "#ffffff", True), "daylight": ("#eceae4", "#f9f8f4", "#1c1b18", False),
+    "arctic": ("#e6edf4", "#f6f9fc", "#14202e", False), "sakura": ("#fbecf1", "#fff8fa", "#3b1b2a", False),
+}
+THEMES = tuple(THEME_CHROME)
 IMG_FORMATS = ("auto", "webp", "avif")
 LEVEL_HELP = {
     "Light": "Best quality, smaller savings",
@@ -234,6 +244,7 @@ class Job:
     out_path: str = ""
     new_size: int = 0
     message: str = ""
+    trim: tuple | None = None   # (start, end) in seconds: press only that part of a video or song
 
 
 class Cancelled(Exception):
@@ -257,6 +268,7 @@ class Engine:
         self._gpu = None
         self._gpu_lock = threading.Lock()
         self.suffix = "_condensed"
+        self.last_plan = {}
 
     # -- ffmpeg plumbing
 
@@ -489,8 +501,29 @@ class Engine:
     BPP = {"libx264": 0.030, "libx265": 0.018, "h264_hw": 0.045, "hevc_hw": 0.030}
     RUNGS = (2160, 1440, 1080, 900, 720, 576, 540, 480, 432, 360, 288, 240)
 
-    def _video(self, job, opts, report):
-        if opts.target_mb and job.size <= opts.target_mb * MB:
+    @staticmethod
+    def _span(job, duration, sample=None):
+        """The part of the file to press: (start, length, trimmed). A sample is a short
+        piece from the middle of that part, used by the quality preview."""
+        t0, t1 = 0.0, duration
+        if job.trim and duration:
+            t0 = max(0.0, min(float(job.trim[0]), duration))
+            t1 = max(t0, min(float(job.trim[1]), duration))
+        length = t1 - t0
+        if sample and length > sample:
+            return t0 + (length - sample) / 2, float(sample), True
+        return t0, length, bool(job.trim) or bool(sample)
+
+    @staticmethod
+    def _src(path, start, length, cut):
+        """ffmpeg input args for the part being pressed."""
+        return ([*(["-ss", f"{start:.3f}"] if start > 0 else []), "-i", path,
+                 *(["-t", f"{length:.3f}"] if cut else [])])
+
+    def _video(self, job, opts, report, sample=None):
+        """Press a video. With `sample` (seconds), press only that long a piece from the
+        middle with the settings the whole video would get, into a temp file."""
+        if opts.target_mb and job.size <= opts.target_mb * MB and not job.trim and not sample:
             raise Skip("Already under target size")
         info = self.probe(job.path)
         streams = info.get("streams", [])
@@ -501,6 +534,9 @@ class Engine:
         v = vids[0]
         auds = [s for s in streams if s.get("codec_type") == "audio"]
         duration = to_float(info.get("format", {}).get("duration")) or to_float(v.get("duration"))
+        start, length, cut = self._span(job, duration, sample)
+        if job.trim and duration:
+            duration = max(0.1, min(duration, job.trim[1]) - max(0.0, job.trim[0]))  # the budget is for the kept part
         lvl = LEVELS[opts.level]
         w, h = int(v.get("width") or 0), int(v.get("height") or 0)
         fps = to_rate(v.get("avg_frame_rate")) or to_rate(v.get("r_frame_rate")) or 30.0
@@ -564,15 +600,26 @@ class Engine:
             elif short > 1080 and opts.level != "Light":
                 cap = 1080
         scale_needed = bool(cap and short > cap)
-
-        out = self.out_path(job, opts, ".mp4")
+        k = cap / short if scale_needed else 1
+        self.last_plan = {"codec": "H.265" if (gpu or cpu_codec) in ("libx265",) or str(gpu).startswith("hevc") else "H.264",
+                          "width": int(round(w * k / 2) * 2), "height": int(round(h * k / 2) * 2),
+                          "fps": round(fps_out, 2), "passes": 2 if two_pass and not gpu else 1,
+                          "gpu": bool(gpu), "video_kbps": v_kbps, "duration": duration,
+                          "start": start, "length": length}
+        src = self._src(job.path, start, length, cut)
+        if sample:
+            fd, out = tempfile.mkstemp(prefix="condenser_sample_", suffix=".mp4")
+            os.close(fd)
+            self.current_out = out
+        else:
+            out = self.out_path(job, opts, ".mp4")
         maps = ["-map", "0:v:0"] + (["-map", "0:a?"] if auds else [])
         tail = ["-map_metadata", "0", "-sn", "-dn", "-movflags", "+faststart", out]
 
         # shortcut: the video track already fits, so only the audio/container changes
         src_v = int(to_float(v.get("bit_rate")) / 1000)
         if target and not scale_needed and fps_out == fps and v.get("codec_name") in ("h264", "hevc") \
-                and 0 < src_v <= v_kbps:
+                and 0 < src_v <= v_kbps and not cut:
             tag = ["-tag:v", "hvc1"] if v.get("codec_name") == "hevc" else []
             self.run_ffmpeg(["-i", job.path, *maps, "-c:v", "copy", *tag, *audio, *tail],
                             duration, report, project=True)
@@ -616,12 +663,12 @@ class Engine:
                         p = ["-pass", "1", "-passlogfile", "pass"]
                         q = ["-pass", "2", "-passlogfile", "pass"]
                     mid = span[0] + (span[1] - span[0]) * 0.4
-                    self.run_ffmpeg([*pre, "-i", job.path, "-map", "0:v:0", *args, "-preset", preset,
+                    self.run_ffmpeg([*pre, *src, "-map", "0:v:0", *args, "-preset", preset,
                                      "-b:v", f"{kbps}k", *p, "-an", "-f", "null", os.devnull],
-                                    duration, report, span=(span[0], mid), cwd=td)
-                    self.run_ffmpeg([*pre, "-i", job.path, *maps, *args, "-preset", preset,
+                                    length, report, span=(span[0], mid), cwd=td)
+                    self.run_ffmpeg([*pre, *src, *maps, *args, "-preset", preset,
                                      "-b:v", f"{kbps}k", *q, *audio, *tail],
-                                    duration, report, span=(mid, span[1]), cwd=td, project=True)
+                                    length, report, span=(mid, span[1]), cwd=td, project=True)
                 return
             if codec == "libx265":
                 args += ["-x265-params", ":".join(x265)]
@@ -651,8 +698,8 @@ class Engine:
                 else:
                     crf = lvl["x264"] if codec == "libx264" else lvl["x265"]
                     args += ["-preset", "medium" if opts.speed == "best" else "fast", "-crf", str(crf)]
-            self.run_ffmpeg([*pre, "-i", job.path, *maps, *args, *audio, *tail],
-                            duration, report, span=span, project=True)
+            self.run_ffmpeg([*pre, *src, *maps, *args, *audio, *tail],
+                            length, report, span=span, project=True)
 
         def encode_safely(codec, kbps, span=(0.0, 1.0)):
             try:
@@ -672,6 +719,9 @@ class Engine:
             codec = cpu_codec  # the GPU refused this file: do it on the CPU instead
             encode_safely(codec, v_kbps)
 
+        self.last_plan["gpu"] = codec != cpu_codec
+        if sample:
+            return out
         # encoders can land a little high: tighten and redo
         budget = v_kbps
         for attempt in range(5):
@@ -697,19 +747,20 @@ class Engine:
         if not auds:
             raise RuntimeError("No audio track found")
         duration = to_float(info.get("format", {}).get("duration"))
+        start, length, cut = self._span(job, duration)
         a = auds[0]
         ch = a.get("channels") or 2
         kbps = LEVELS[opts.level]["music"]
         if ch == 1:
             kbps = max(64, int(kbps * 0.7) // 16 * 16)
         src = int(to_float(a.get("bit_rate") or info.get("format", {}).get("bit_rate")) / 1000)
-        if a.get("codec_name") in ("aac", "mp3", "opus", "vorbis") and 0 < src <= kbps * 1.1:
+        if a.get("codec_name") in ("aac", "mp3", "opus", "vorbis") and 0 < src <= kbps * 1.1 and not cut:
             raise Skip("Already compact, original kept")
         out = self.out_path(job, opts, ".m4a")
-        self.run_ffmpeg(["-i", job.path, "-map", "0:a:0", "-vn", "-c:a", "aac",
+        self.run_ffmpeg([*self._src(job.path, start, length, cut), "-map", "0:a:0", "-vn", "-c:a", "aac",
                          "-b:a", f"{kbps}k", *(["-ac", "2"] if ch > 2 else []),
                          "-map_metadata", "0", "-movflags", "+faststart", out],
-                        duration, report, project=True)
+                        length, report, project=True)
         return out
 
     # -- images
@@ -873,6 +924,75 @@ class Engine:
             if r.returncode == 0 and r.stdout:
                 return r.stdout
         return None
+
+    def motion(self, path, kind, edge=320, seconds=3.0):
+        """A short looping clip of a video or animated GIF, as (bytes, mime), or None.
+        Animated WebP where ffmpeg has it (small and sharp), otherwise an animated GIF."""
+        if not self.ffmpeg:
+            return None
+        start = 0.0
+        if kind == "Video":
+            try:
+                info = self.probe(path)
+                dur = to_float(info.get("format", {}).get("duration"))
+            except Exception:  # noqa: BLE001
+                dur = 0
+            if dur and dur < 1:
+                return None
+            start = min(dur * 0.1, 30.0) if dur > seconds + 1 else 0.0
+        elif not path.lower().endswith(".gif"):
+            return None
+        size = f"scale='if(gt(iw,ih),min({edge},iw),-2)':'if(gt(iw,ih),-2,min({edge},ih))':flags=bicubic"
+        if self.has_encoder("libwebp_anim"):
+            vf, enc, mime = [f"fps=12,{size}"], ["-c:v", "libwebp_anim", "-lossless", "0", "-q:v", "55",
+                                                  "-compression_level", "3", "-loop", "0", "-f", "webp"], "image/webp"
+        else:
+            vf = [f"fps=10,{size},split[a][b];[a]palettegen=max_colors=96[p];[b][p]paletteuse=dither=bayer"]
+            enc, mime = ["-loop", "0", "-f", "gif"], "image/gif"
+        try:
+            r = subprocess.run(
+                [self.ffmpeg, "-hide_banner", "-loglevel", "error",
+                 *(["-ss", f"{start:.2f}"] if start else []), "-t", f"{seconds:.2f}", "-i", path,
+                 "-map", "0:v:0", "-an", "-vf", vf[0], *enc, "pipe:1"],
+                capture_output=True, timeout=60, creationflags=NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0 or not r.stdout:
+            return None
+        return r.stdout, mime
+
+    def frame(self, path, t, width=640, accurate=True):
+        """One JPEG frame at t seconds, `width` pixels wide (upscaled too), or None."""
+        if not self.ffmpeg:
+            return None
+        seek = ["-ss", f"{max(0.0, t):.3f}"] + ([] if accurate else ["-noaccurate_seek"])
+        try:
+            r = subprocess.run(
+                [self.ffmpeg, "-hide_banner", "-loglevel", "error", *seek, "-i", path,
+                 "-map", "0:v:0", "-frames:v", "1", "-vf", f"scale={width}:-2:flags=lanczos,format=yuvj420p",
+                 "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "3", "pipe:1"],
+                capture_output=True, timeout=30, creationflags=NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout if r.returncode == 0 and r.stdout else None
+
+    def filmstrip(self, path, duration, n=12, height=64):
+        """n frames spread over the video, side by side in one JPEG, or None."""
+        if not self.ffmpeg or not duration:
+            return None
+        ins, chains = [], []
+        for i in range(n):
+            ins += ["-ss", f"{duration * (i + 0.5) / n:.3f}", "-noaccurate_seek", "-i", path]
+            chains.append(f"[{i}:v:0]scale=-2:{height},setsar=1,trim=end_frame=1,setpts=0[f{i}]")
+        graph = ";".join(chains) + ";" + "".join(f"[f{i}]" for i in range(n)) + f"hstack=inputs={n},format=yuvj420p"
+        try:
+            r = subprocess.run(
+                [self.ffmpeg, "-hide_banner", "-loglevel", "error", *ins, "-filter_complex", graph,
+                 "-frames:v", "1", "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", "pipe:1"],
+                capture_output=True, timeout=60, creationflags=NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout if r.returncode == 0 and r.stdout else None
 
     # -- everything else
 
@@ -1610,6 +1730,8 @@ def clean_prefs(raw, base=None):
             out[k] = max(150, min(2000, int(v))) if isinstance(v, (int, float)) else d
         elif k == "accent":
             out[k] = v if v in ACCENTS else d
+        elif k == "theme":
+            out[k] = v if v in THEMES else d
         elif k == "motion":
             out[k] = v if v in ("full", "calm") else d
         elif k == "suffix":
@@ -1628,6 +1750,9 @@ def load_settings():
             s["max_res"] = "auto"
         if saved.get("codec_rev", 0) < 1 and s["codec"] == "libx264":
             s["codec"] = "auto"  # H.264 was only the old default: let Auto pick from now on
+        old = saved.get("prefs")
+        if isinstance(old, dict) and "theme" not in old and old.get("accent") == "yellow":
+            old["accent"] = "theme"  # yellow was only the old default: follow the theme from now on
     except (OSError, ValueError, AttributeError):
         pass
     if s["level"] not in LEVELS:
@@ -1687,10 +1812,234 @@ def set_clipboard(text):
     return True
 
 
+# ------------------------------------------------------ right-click and launches --
+
+MENU_LABEL = "Compress with Condenser"
+
+
+def _app_exe():
+    """The installed app's program, or None when running from source."""
+    return os.path.abspath(sys.executable) if getattr(sys, "frozen", False) else None
+
+
+def shell_menu(on, exe=None, base=r"Software\Classes", services=None):
+    """Add or remove "Compress with Condenser" on right-click: File Explorer (this user
+    only, no admin needed) or a Finder Quick Action. False when there's no app to point at."""
+    exe = exe or _app_exe()
+    if IS_MAC:
+        return mac_quick_action(on, exe, services)
+    if os.name != "nt":
+        return False
+    import winreg
+    keys = [rf"{base}\SystemFileAssociations\{e}\shell\Condenser"
+            for e in sorted(VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS)] + [rf"{base}\Directory\shell\Condenser"]
+    HK = winreg.HKEY_CURRENT_USER
+    changed = False
+    if on and not exe:
+        return False
+    for k in keys:
+        if on:
+            cmd = f'"{exe}" "%1"'
+            try:
+                with winreg.OpenKey(HK, k + r"\command") as h:
+                    if winreg.QueryValueEx(h, "")[0] == cmd:
+                        continue
+            except OSError:
+                pass
+            with winreg.CreateKey(HK, k) as h:
+                winreg.SetValueEx(h, "", 0, winreg.REG_SZ, MENU_LABEL)
+                winreg.SetValueEx(h, "Icon", 0, winreg.REG_SZ, f"{exe},0")
+                winreg.SetValueEx(h, "MultiSelectModel", 0, winreg.REG_SZ, "Player")
+            with winreg.CreateKey(HK, k + r"\command") as h:
+                winreg.SetValueEx(h, "", 0, winreg.REG_SZ, cmd)
+            changed = True
+        else:
+            for sub in (k + r"\command", k):
+                try:
+                    winreg.DeleteKey(HK, sub)
+                    changed = True
+                except OSError:
+                    pass
+    if changed:
+        try:
+            import ctypes
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)  # menus changed
+        except Exception:
+            pass
+    return True
+
+
+def mac_quick_action(on, exe, services=None, command=None):
+    """A Finder Quick Action (~/Library/Services) that opens the files in Condenser."""
+    import plistlib
+    import uuid
+    folder = os.path.join(services or os.path.expanduser("~/Library/Services"), f"{MENU_LABEL}.workflow")
+    if not on:
+        shutil.rmtree(folder, ignore_errors=True)
+        return True
+    if not command:
+        app = os.path.dirname(os.path.dirname(os.path.dirname(exe))) if exe else ""
+        if not app.endswith(".app"):
+            return False
+        # -n starts a fresh copy, which hands the files to the open window and quits
+        command = f'open -n -a "{app}" --args "$@"'
+    contents = os.path.join(folder, "Contents")
+    os.makedirs(contents, exist_ok=True)
+    info = {"NSServices": [{
+        "NSMenuItem": {"default": MENU_LABEL},
+        "NSMessage": "runWorkflowAsService",
+        "NSRequiredContext": {"NSApplicationIdentifier": "com.apple.finder"},
+        "NSSendFileTypes": ["public.item"],
+    }]}
+    ids = [str(uuid.uuid4()).upper() for _ in range(3)]
+    action = {
+        "AMAccepts": {"Container": "List", "Optional": True, "Types": ["com.apple.cocoa.string"]},
+        "AMActionVersion": "2.0.3",
+        "AMApplication": ["Automator"],
+        "AMParameterProperties": {k: {} for k in ("COMMAND_STRING", "CheckedForUserDefaultShell",
+                                                   "inputMethod", "shell", "source")},
+        "AMProvides": {"Container": "List", "Types": ["com.apple.cocoa.string"]},
+        "ActionBundlePath": "/System/Library/Automator/Run Shell Script.action",
+        "ActionName": "Run Shell Script",
+        "ActionParameters": {"COMMAND_STRING": command, "CheckedForUserDefaultShell": True,
+                             "inputMethod": 1, "shell": "/bin/bash", "source": ""},
+        "BundleIdentifier": "com.apple.RunShellScript",
+        "CFBundleVersion": "2.0.3",
+        "CanShowSelectedItemsWhenRun": False,
+        "CanShowWhenRun": True,
+        "Category": ["AMCategoryUtilities"],
+        "Class Name": "RunShellScriptAction",
+        "InputUUID": ids[0], "OutputUUID": ids[1], "UUID": ids[2],
+        "Keywords": ["Shell", "Script", "Command", "Run", "Unix"],
+        "UnlocalizedApplications": ["Automator"],
+        "isViewVisible": 1,
+        "location": "309.000000:253.000000",
+        "nibPath": "/System/Library/Automator/Run Shell Script.action/Contents/Resources/Base.lproj/main.nib",
+    }
+    flow = {
+        "AMApplicationBuild": "523", "AMApplicationVersion": "2.10", "AMDocumentVersion": "2",
+        "actions": [{"action": action, "isViewVisible": 1}],
+        "connectors": {},
+        "workflowMetaData": {
+            "applicationBundleIDsByPath": {}, "applicationPaths": [],
+            "inputTypeIdentifier": "com.apple.Automator.fileSystemObject",
+            "outputTypeIdentifier": "com.apple.Automator.nothing",
+            "presentationMode": 15, "processesInput": 0,
+            "serviceInputTypeIdentifier": "com.apple.Automator.fileSystemObject",
+            "serviceOutputTypeIdentifier": "com.apple.Automator.nothing",
+            "serviceProcessesInput": 0, "systemImageName": "NSActionTemplate",
+            "useAutomaticInputType": 0, "workflowTypeIdentifier": "com.apple.Automator.servicesMenu",
+        },
+    }
+    with open(os.path.join(contents, "Info.plist"), "wb") as f:
+        plistlib.dump(info, f)
+    with open(os.path.join(contents, "document.wflow"), "wb") as f:
+        plistlib.dump(flow, f)
+    try:
+        subprocess.run(["/System/Library/CoreServices/pbs", "-update"], timeout=10, capture_output=True)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return True
+
+
+class Instance:
+    """One Condenser window at a time. A second launch (say, right-click > Compress with
+    Condenser on five files, which starts five copies) hands its files to the first and quits."""
+
+    def __init__(self, folder=None):
+        self.folder = folder or os.path.dirname(settings_file())
+        self.lock = None
+
+    def _paths(self):
+        os.makedirs(self.folder, exist_ok=True)
+        return os.path.join(self.folder, "instance.lock"), os.path.join(self.folder, "instance.json")
+
+    def acquire(self):
+        """True if this is the first copy."""
+        lock_path, _ = self._paths()
+        fh = open(lock_path, "a+")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        self.lock = fh
+        return True
+
+    def forward(self, paths, wait=10.0):
+        """Give the files to the first copy. False if it never answered."""
+        _, info_path = self._paths()
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            try:
+                with open(info_path, encoding="utf-8") as f:
+                    info = json.load(f)
+                if os.name == "nt":
+                    import ctypes
+                    ctypes.windll.user32.AllowSetForegroundWindow(int(info.get("pid", -1)))
+                with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=2) as c:
+                    c.sendall(json.dumps({"token": info["token"], "paths": paths}).encode() + b"\n")
+                    if c.recv(8).startswith(b"ok"):
+                        return True
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            time.sleep(0.25)
+        return False
+
+    def serve(self, handler):
+        """Listen for later launches; handler(paths) runs on a worker thread."""
+        token = secrets.token_hex(16)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(16)
+        _, info_path = self._paths()
+        with open(info_path, "w", encoding="utf-8") as f:
+            json.dump({"port": srv.getsockname()[1], "token": token, "pid": os.getpid()}, f)
+
+        def loop():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                with c:
+                    try:
+                        c.settimeout(3)
+                        data = b""
+                        while not data.endswith(b"\n") and len(data) < 1 << 20:
+                            chunk = c.recv(65536)
+                            if not chunk:
+                                break
+                            data += chunk
+                        msg = json.loads(data.decode("utf-8"))
+                        if msg.get("token") != token:
+                            continue
+                        c.sendall(b"ok")
+                    except (OSError, ValueError, AttributeError):
+                        continue
+                paths = [p for p in msg.get("paths") or [] if isinstance(p, str)]
+                threading.Thread(target=handler, args=(paths,), daemon=True).start()
+
+        threading.Thread(target=loop, daemon=True).start()
+        return srv
+
+
 def job_dict(job):
     return {"id": job.iid, "name": os.path.basename(job.path), "path": job.path,
             "kind": job.kind, "size": job.size, "state": job.state,
-            "new_size": job.new_size, "out_path": job.out_path, "message": job.message}
+            "new_size": job.new_size, "out_path": job.out_path, "message": job.message,
+            "trim": list(job.trim) if job.trim else None}
+
+
+def data_url(jpeg):
+    import base64
+    return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode() if jpeg else None
 
 
 MEDIA_FILTER = "Media files (" + ";".join(f"*{e}" for e in sorted(VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS)) + ")"
@@ -1713,9 +2062,16 @@ class Api:
         self._share_paths = []
         self._last_progress = 0.0
         self._thumbs = {}
+        self._motion = {}
         self._recv = None
         self._update = None
         self._updating = False
+        self._info = {}          # job id -> {"duration", "strip"} for the trim window
+        self._pv = None          # the quality preview's own engine, so it never trips the press
+        self._pv_out = None
+        self._lock = threading.Lock()
+        self._pv_result = None
+        self._chrome = None
         threading.Thread(target=self._engine.gpu, daemon=True).start()
 
     # -- plumbing
@@ -1788,8 +2144,8 @@ class Api:
         return self.add_paths(paths[:1]) if paths else {"added": []}
 
     def add_paths(self, paths):
-        if self._running:
-            return {"added": [], "error": "Wait for the press to finish before adding files."}
+        """Put files (and everything pressable inside folders) on the belt. Works during
+        a press run too: new files join the queue and get pressed in the same run."""
         known = {os.path.normcase(j.path) for j in self._jobs.values()}
         files, too_big, added = [], [], []
         for p in paths or []:
@@ -1810,9 +2166,10 @@ class Api:
             if size > MAX_INPUT_MB * MB:
                 too_big.append(f"{os.path.basename(f)} ({fmt_size(size)})")
                 continue
-            job = Job(path=f, kind=kind_of(f), size=size, iid=f"j{self._next_id}")
-            self._next_id += 1
-            self._jobs[job.iid] = job
+            with self._lock:
+                job = Job(path=f, kind=kind_of(f), size=size, iid=f"j{self._next_id}")
+                self._next_id += 1
+                self._jobs[job.iid] = job
             known.add(os.path.normcase(f))
             added.append(job_dict(job))
         return {"added": added, "too_big": too_big,
@@ -1831,11 +2188,25 @@ class Api:
         self._thumbs[job_id] = url
         return url
 
+    def motion(self, job_id):
+        """A data: URL of a short looping clip for a video or GIF on the belt, or None."""
+        if job_id in self._motion:
+            return self._motion[job_id]
+        job = self._jobs.get(job_id)
+        if not job:
+            return None
+        import base64
+        got = self._engine.motion(job.path, job.kind)
+        url = f"data:{got[1]};base64," + base64.b64encode(got[0]).decode() if got else None
+        self._motion[job_id] = url
+        return url
+
     def remove(self, ids):
-        if self._running:
-            return False
-        for i in ids or []:
-            self._jobs.pop(i, None)
+        with self._lock:
+            for i in ids or []:
+                j = self._jobs.get(i)
+                if j and (not self._running or j.state == "queued"):
+                    self._jobs.pop(i, None)
         return True
 
     def clear(self):
@@ -1868,12 +2239,220 @@ class Api:
         self._save_settings()
         return None
 
+    # -- trim
+
+    def media_info(self, job_id):
+        """Length and a filmstrip of a video or song, for the trim window."""
+        job = self._jobs.get(job_id)
+        if not job or job.kind not in ("Video", "Audio"):
+            return {"error": "Only videos and songs can be trimmed."}
+        if job_id not in self._info:
+            try:
+                info = self._engine.probe(job.path)
+            except Exception as e:  # noqa: BLE001
+                return {"error": str(e) or "Couldn't read this file."}
+            vids = [s for s in info.get("streams", []) if s.get("codec_type") == "video"
+                    and not s.get("disposition", {}).get("attached_pic")]
+            dur = to_float(info.get("format", {}).get("duration")) or \
+                (to_float(vids[0].get("duration")) if vids else 0)
+            if not dur:
+                return {"error": "Couldn't read how long this file is."}
+            strip = data_url(self._engine.filmstrip(job.path, dur)) if vids else None
+            self._info[job_id] = {"duration": dur, "strip": strip, "video": bool(vids),
+                                  "fps": (to_rate(vids[0].get("avg_frame_rate")) or 30.0) if vids else 0}
+        return {**self._info[job_id], "trim": list(job.trim) if job.trim else None}
+
+    def frame_at(self, job_id, t, exact=False):
+        job = self._jobs.get(job_id)
+        if not job or job.kind != "Video":
+            return None
+        return data_url(self._engine.frame(job.path, float(t), width=720, accurate=bool(exact)))
+
+    def set_trim(self, job_id, start=None, end=None):
+        """Keep only start..end seconds of a video or song (None: keep it all)."""
+        job = self._jobs.get(job_id)
+        if not job or job.state == "working":
+            return {"error": "That file is being pressed right now."}
+        dur = self._info.get(job_id, {}).get("duration") or 0
+        if start is None or end is None:
+            job.trim = None
+        else:
+            start, end = max(0.0, float(start)), float(end)
+            if dur:
+                end = min(end, dur)
+            if end - start < 0.5:
+                return {"error": "Keep at least half a second."}
+            whole = start < 0.05 and dur and end > dur - 0.05
+            job.trim = None if whole else (round(start, 3), round(end, 3))
+        if job.state != "queued":   # trimming a pressed file: put it back in line
+            job.state, job.message, job.new_size, job.out_path = "queued", "", 0, ""
+        return {"job": job_dict(job)}
+
+    # -- quality preview
+
+    PREVIEW_SECONDS = 5
+
+    def preview(self, job_id, opts):
+        """Press a 5-second piece of a video with the current settings in the background.
+        Sends "preview" events; the pictures come from preview_result()."""
+        job = self._jobs.get(job_id)
+        if not job or job.kind != "Video":
+            return {"error": "Pick a video to preview."}
+        if self._running:
+            return {"error": "The press is busy. Preview again when it's done."}
+        if self._pv and self._pv._proc:
+            return {"error": "A preview is already running."}
+        options = self._options(opts or {})
+        if isinstance(options, str):
+            return {"error": options}
+        if self._pv is None:
+            pv = Engine()
+            pv._gpu = self._engine.gpu()   # reuse what the main engine already found out
+            pv._encoders = self._engine._encoders
+            self._pv = pv
+        pv = self._pv
+        pv.suffix = self._engine.suffix
+        pv.cancel_event.clear()
+        self._drop_preview_file()
+        self._pv_result = None
+        threading.Thread(target=self._preview_work, args=(pv, job, options), daemon=True).start()
+        return {"ok": True}
+
+    def _preview_work(self, pv, job, opts):
+        last = [0.0]
+
+        def report(frac, projected):
+            now = time.monotonic()
+            if now - last[0] >= 0.15 or frac >= 1.0:
+                last[0] = now
+                self._emit("preview", stage="progress", frac=frac)
+
+        t = time.monotonic()
+        try:
+            out = pv._video(job, opts, report, sample=self.PREVIEW_SECONDS)
+        except Cancelled:
+            if pv.current_out and os.path.exists(pv.current_out):
+                os.remove(pv.current_out)
+            self._emit("preview", stage="cancelled")
+            return
+        except Exception as e:  # noqa: BLE001
+            self._emit("preview", stage="error", message=str(e) or e.__class__.__name__)
+            return
+        spent = time.monotonic() - t
+        self._pv_out = out
+        plan = dict(pv.last_plan)
+        self._emit("preview", stage="frames")
+        mid = plan["length"] / 2
+        info = self._info.get(job.iid) or {}
+        width = min(1600, max(640, int(plan["width"] * 1.5)))
+        before = pv.frame(job.path, plan["start"] + mid, width=width)
+        after = pv.frame(out, mid, width=width)
+        ratio = plan["duration"] / plan["length"] if plan["length"] else 1
+        sample_size = os.path.getsize(out)
+        size = int(sample_size * ratio)
+        if opts.target_mb:
+            size = min(size, int(opts.target_mb * MB * 0.985))
+        # the sample pays start-up costs the full run pays once: take ~1.5 s off per pass
+        work = max(spent * 0.35, spent - 1.5 * plan["passes"])
+        self._pv_result = {"before": data_url(before), "after": data_url(after), "plan": plan,
+                           "est_seconds": int(work * ratio + 2), "est_size": size,
+                           "sample_seconds": round(spent, 1), "src_size": job.size,
+                           "src": info.get("video")}
+        self._emit("preview", stage="done")
+
+    def preview_result(self):
+        return self._pv_result
+
+    def preview_cancel(self):
+        if self._pv:
+            self._pv.cancel()
+        return True
+
+    def preview_open(self):
+        p = self._pv_out
+        if not p or not os.path.exists(p):
+            return False
+        if os.name == "nt":
+            os.startfile(p)  # noqa: S606 - the user's own video player
+        else:
+            subprocess.Popen(["open" if IS_MAC else "xdg-open", p])
+        return True
+
+    def _drop_preview_file(self):
+        p, self._pv_out = self._pv_out, None
+        if p and os.path.exists(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+    # -- window chrome and the right-click menu
+
+    def set_chrome(self, caption, text, dark=True):
+        """Paint the Windows title bar in the theme's colours."""
+        self._chrome = (caption, text, dark)
+        if os.name != "nt" or not self._window:
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            def ref(hexcolor):
+                h = hexcolor.lstrip("#")
+                r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+                return ctypes.c_int(r | g << 8 | b << 16)
+            hwnd = wintypes.HWND(int(str(self._window.native.Handle)))
+            dwm = ctypes.windll.dwmapi
+            dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(ctypes.c_int(1 if dark else 0)), 4)
+            dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(ref(caption)), 4)
+            dwm.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(ref(text)), 4)
+            return True
+        except Exception:
+            return False
+
+    def set_context_menu(self, on):
+        on = bool(on)
+        self._settings["prefs"]["context_menu"] = on
+        self._save_settings()
+        try:
+            ok = shell_menu(on)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "msg": f"Couldn't change the menu: {e}"}
+        where = "Finder's Quick Actions" if IS_MAC else "File Explorer"
+        if not ok:
+            return {"ok": False, "msg": "The right-click item comes with the installed app, not this test copy."}
+        if not on:
+            return {"ok": True, "msg": f"Removed from {where}."}
+        if IS_MAC:
+            return {"ok": True, "msg": "Right-click a file in Finder › Quick Actions › Compress with Condenser."}
+        return {"ok": True, "msg": "Right-click a file › Compress with Condenser. On Windows 11 it's under Show more options."}
+
+    def _incoming(self, paths):
+        """Files handed over by another launch (Explorer/Finder right-click)."""
+        res = self.add_paths(paths) if paths else {"added": []}
+        self._emit("incoming", res=res)
+        self._raise()
+
+    def _raise(self):
+        w = self._window
+        if not w:
+            return
+        try:
+            w.restore()
+            w.show()
+        except Exception:
+            pass
+        if os.name == "nt":
+            try:
+                import ctypes
+                ctypes.windll.user32.SetForegroundWindow(int(str(w.native.Handle)))
+            except Exception:
+                pass
+
     # -- pressing
 
-    def start(self, opts):
-        if self._running:
-            return {"error": "Already pressing."}
-        self.save_settings(opts)
+    def _options(self, opts):
+        """Options from the page's settings, or an error message."""
         raw = str(opts.get("target_mb") or "").strip().upper()
         unit = opts.get("target_unit") if opts.get("target_unit") in UNITS else "MB"
         for u in UNITS:
@@ -1886,15 +2465,11 @@ class Api:
                 if target <= 0:
                     raise ValueError
             except ValueError:
-                return {"error": "Target size needs to be a number, like 25. Clear it to use Pressure instead."}
+                return "Target size needs to be a number, like 25. Clear it to use Pressure instead."
         out_dir = self._settings.get("out_dir")
         if out_dir and not os.path.isdir(out_dir):
-            return {"error": "The Save to folder doesn't exist any more. Pick another one."}
-        todo = [j for j in self._jobs.values() if j.state in ("queued", "error", "cancelled")]
-        if not todo:
-            return {"error": "Nothing to press. Add some files first." if not self._jobs
-                    else "Everything here is already pressed. Add more files."}
-        options = Options(
+            return "The Save to folder doesn't exist any more. Pick another one."
+        return Options(
             level=opts.get("level") if opts.get("level") in LEVELS else "Balanced",
             codec=opts.get("codec") if opts.get("codec") in CODECS.values() else "auto",
             max_res=opts.get("max_res") if opts.get("max_res") in RESOLUTIONS.values() else "auto",
@@ -1902,6 +2477,18 @@ class Api:
             target_mb=target, out_dir=out_dir,
             speed=opts.get("speed") if opts.get("speed") in SPEEDS else "instant",
             img_format=opts.get("img_format") if opts.get("img_format") in IMG_FORMATS else "auto")
+
+    def start(self, opts):
+        if self._running:
+            return {"error": "Already pressing."}
+        self.save_settings(opts)
+        options = self._options(opts)
+        if isinstance(options, str):
+            return {"error": options}
+        todo = [j for j in self._jobs.values() if j.state in ("queued", "error", "cancelled")]
+        if not todo:
+            return {"error": "Nothing to press. Add some files first." if not self._jobs
+                    else "Everything here is already pressed. Add more files."}
         for j in todo:
             j.state, j.message, j.new_size, j.out_path = "queued", "", 0, ""
         self._running = True
@@ -1915,9 +2502,21 @@ class Api:
             self._engine.cancel()
         return True
 
+    def _next_queued(self):
+        with self._lock:
+            return next((j for j in self._jobs.values() if j.state == "queued"), None)
+
     def _work(self, jobs, opts):
-        total = len(jobs)
-        for i, job in enumerate(jobs):
+        jobs = list(jobs)
+        i = -1
+        while True:
+            job = self._next_queued()
+            if job is None:
+                break
+            if job not in jobs:
+                jobs.append(job)   # added while the press was running: it joins this run
+            i += 1
+            total = i + 1 + sum(1 for j in self._jobs.values() if j.state == "queued" and j is not job)
             if self._engine.cancel_event.is_set():
                 job.state, job.message = "cancelled", "Cancelled"
                 self._emit("job", job=job_dict(job))
@@ -1952,7 +2551,9 @@ class Api:
                 self._cleanup()
                 job.state, job.message = "error", str(e) or e.__class__.__name__
             self._emit("job", job=job_dict(job))
-        self._running = False
+        with self._lock:
+            self._running = False
+        jobs = [j for j in jobs if j.iid in self._jobs]
         done = [j for j in jobs if j.state == "done"]
         self._emit("finished", cancelled=self._engine.cancel_event.is_set(),
                     done=len(done), failed=sum(j.state == "error" for j in jobs),
@@ -2306,22 +2907,9 @@ class Api:
             pass
 
     def _on_shown(self, window=None):
-        """Dark title bar to match the window (Windows 10 2004+ / 11)."""
-        if os.name != "nt":
-            return
-        try:
-            import ctypes
-            from ctypes import wintypes
-            hwnd = wintypes.HWND(int(str(self._window.native.Handle)))
-            dwm = ctypes.windll.dwmapi
-            on = ctypes.c_int(1)
-            dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(on), 4)
-            caption = ctypes.c_int(0x001F1C1A)   # #1a1c1f as COLORREF
-            dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption), 4)
-            text = ctypes.c_int(0x00E8EFF1)      # #f1efe8
-            dwm.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text), 4)
-        except Exception:
-            pass
+        """Title bar in the theme's colours (Windows 10 2004+ / 11)."""
+        _, rail, text, dark = THEME_CHROME.get(self._settings["prefs"].get("theme"), THEME_CHROME["foundry"])
+        self.set_chrome(*(self._chrome or (rail, text, dark)))
 
     def _on_closing(self, window=None):
         if self._running:
@@ -2339,7 +2927,17 @@ def main():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Condenser.App")
         except Exception:
             pass
+    paths = [os.path.abspath(a) for a in sys.argv[1:] if not a.startswith("-") and os.path.exists(a)]
+    inst = Instance()
+    if not inst.acquire() and inst.forward(paths):
+        return  # the open window has the files now
     api = Api()
+    if paths:
+        api.add_paths(paths)
+    if inst.lock:
+        inst.serve(api._incoming)
+    if api._settings["prefs"].get("context_menu") and _app_exe():
+        threading.Thread(target=lambda: shell_menu(True), daemon=True).start()
     width, height, x, y = 1280, 820, None, None
     try:  # fit inside the area above the taskbar and centre there
         if os.name != "nt":
@@ -2355,7 +2953,8 @@ def main():
         pass
     window = webview.create_window(
         APP_NAME, url=os.path.join(app_dir(), "app", "index.html"), js_api=api,
-        width=width, height=height, x=x, y=y, min_size=(980, 640), background_color="#24272b")
+        width=width, height=height, x=x, y=y, min_size=(980, 640),
+        background_color=THEME_CHROME.get(api._settings["prefs"].get("theme"), THEME_CHROME["foundry"])[0])
     api._window = window
     window.events.loaded += api._on_loaded
     window.events.shown += api._on_shown

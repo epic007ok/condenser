@@ -26,6 +26,10 @@
   <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 9.5a4.25 4.25 0 0 1-.5 8.5z"/></symbol>
   <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
+  <symbol id="i-cut" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M8.1 8.1 20 20M14.5 9.5 20 4M8.1 15.9l3.4-3.4"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
 </svg>
 
 <div class="app">
@@ -44,12 +48,12 @@
               <select id="unit" class="unit" aria-label="Target size unit"><option>KB</option><option selected>MB</option><option>GB</option></select>
             </div>
             <div class="chips" role="group" aria-label="Common upload limits">
-              <button class="chip" data-mb="10">10</button>
-              <button class="chip" data-mb="25">25</button>
-              <button class="chip" data-mb="50">50</button>
-              <button class="chip" data-mb="100">100</button>
-              <button class="chip" data-mb="500">500</button>
-              <button class="chip" data-mb="">Off</button>
+              <button class="chip" data-mb="10"><small>Discord</small>10</button>
+              <button class="chip" data-mb="25"><small>Email</small>25</button>
+              <button class="chip" data-mb="50"><small>Basic</small>50</button>
+              <button class="chip" data-mb="100"><small>WhatsApp</small>100</button>
+              <button class="chip" data-mb="500"><small>Nitro</small>500</button>
+              <button class="chip off" data-mb="">Off</button>
             </div>
           </div>
         </div>
@@ -148,6 +152,10 @@
         </div>
         <div class="base steel"></div>
       </div>
+      <div class="tools" id="tools" hidden>
+        <button class="tool" id="trimBtn"><svg class="i"><use href="#i-cut"/></svg><span>Trim</span><em id="trimTag" hidden></em></button>
+        <button class="tool" id="previewBtn"><svg class="i"><use href="#i-eye"/></svg><span>Preview 5 s</span></button>
+      </div>
       <div class="readrow" aria-live="polite">
         <div class="readmeta"><b id="capName"></b><span id="capSub"></span></div>
         <div class="readout" id="readout">—</div>
@@ -188,6 +196,15 @@
       <button class="iconbtn" id="cpClose" aria-label="Close settings"><svg class="i"><use href="#i-x"/></svg></button>
     </header>
     <div class="cp-bays">
+      <section class="bay themes" aria-labelledby="bTheme">
+        <div class="bay-top">
+          <h3 id="bTheme"><i></i>Theme</h3>
+          <span class="theme-now" id="themeNow"></span>
+          <button class="pushbtn" id="themeShuffle"><svg class="i"><use href="#i-shuffle"/></svg>Surprise me</button>
+        </div>
+        <div class="theme-grid" id="themeGrid" role="radiogroup" aria-label="Theme"></div>
+      </section>
+
       <section class="bay" aria-labelledby="bSound">
         <h3 id="bSound"><i></i>Sound</h3>
         <div class="ctl"><div class="ctl-txt"><b>Finish sound</b><span>Plays when a press run is done</span></div><button class="rocker" data-pref="sound" role="switch"><span>O</span><span>I</span></button></div>
@@ -197,8 +214,9 @@
 
       <section class="bay" aria-labelledby="bLook">
         <h3 id="bLook"><i></i>Look</h3>
-        <div class="ctl col"><div class="ctl-txt"><b>Accent lamp</b><span>The colour of buttons and highlights</span></div>
+        <div class="ctl col"><div class="ctl-txt"><b>Accent lamp</b><span>Buttons and highlights. The first one follows the theme</span></div>
           <div class="lamps" role="radiogroup" aria-label="Accent colour" data-pref="accent">
+            <button role="radio" data-v="theme" aria-label="Match the theme" class="lamp-theme"></button>
             <button role="radio" data-v="yellow" aria-label="Yellow" style="--c:#ffc400"></button>
             <button role="radio" data-v="orange" aria-label="Orange" style="--c:#ff7a1a"></button>
             <button role="radio" data-v="lime" aria-label="Lime" style="--c:#a3e635"></button>
@@ -223,7 +241,10 @@
           <span class="tape-eg" id="cpSuffixEg"></span></div>
         <div class="ctl"><div class="ctl-txt"><b>Show folder when done</b><span>Opens it after a press run</span></div><button class="rocker" data-pref="open_when_done" role="switch"><span>O</span><span>I</span></button></div>
         <div class="ctl"><div class="ctl-txt"><b>Previews</b><span>Thumbnails on the belt and the press</span></div><button class="rocker" data-pref="thumbs" role="switch"><span>O</span><span>I</span></button></div>
+        <div class="ctl"><div class="ctl-txt"><b>Moving previews</b><span>Videos and GIFs play on the belt and the press</span></div><button class="rocker" data-pref="motion_previews" role="switch"><span>O</span><span>I</span></button></div>
         <div class="ctl"><div class="ctl-txt"><b>Double-check Clear</b><span>Clear asks "Sure?" first</span></div><button class="rocker" data-pref="confirm_clear" role="switch"><span>O</span><span>I</span></button></div>
+        <div class="ctl"><div class="ctl-txt"><b>Right-click menu</b><span id="cmText">"Compress with Condenser" in File Explorer</span></div><button class="rocker" data-pref="context_menu" role="switch"><span>O</span><span>I</span></button></div>
+        <p class="hint" id="cmMsg" aria-live="polite"></p>
       </section>
 
       <section class="bay" aria-labelledby="bUpd">
@@ -234,6 +255,82 @@
         <p class="hint" id="cpCheckMsg" aria-live="polite"></p>
       </section>
     </div>
+  </div>
+</div>
+
+<!-- trim -->
+<div class="mveil" id="trimVeil" hidden>
+  <div class="modal" id="trimBox" role="dialog" aria-modal="true" aria-labelledby="trimTitle" tabindex="-1">
+    <div class="cp-hazard" aria-hidden="true"></div>
+    <header class="modal-head">
+      <h2 id="trimTitle">TRIM</h2><span class="modal-sub" id="trimName"></span>
+      <button class="iconbtn" id="trimClose" aria-label="Close trim"><svg class="i"><use href="#i-x"/></svg></button>
+    </header>
+    <div class="trim-view" id="trimView">
+      <img id="trimFrame" alt="">
+      <div class="trim-audio" id="trimAudio" hidden><svg class="i"><use href="#i-audio"/></svg></div>
+      <span class="trim-stamp" id="trimStamp">0:00.0</span>
+      <span class="trim-load" id="trimLoad">Reading the video…</span>
+    </div>
+    <div class="trim-track" id="trimTrack">
+      <div class="trim-strip" id="trimStrip"></div>
+      <div class="trim-shade l" id="shadeL"></div><div class="trim-shade r" id="shadeR"></div>
+      <div class="trim-win" id="trimWin"></div>
+      <div class="trim-head" id="trimHead"></div>
+      <button class="trim-h l" id="hStart" role="slider" aria-label="Start of the part to keep"><i></i></button>
+      <button class="trim-h r" id="hEnd" role="slider" aria-label="End of the part to keep"><i></i></button>
+    </div>
+    <div class="trim-times">
+      <label class="tfield">Start<input id="tStart" spellcheck="false" autocomplete="off"></label>
+      <div class="trim-len"><b id="tLen">0:00</b><span id="tGain"></span></div>
+      <label class="tfield r">End<input id="tEnd" spellcheck="false" autocomplete="off"></label>
+    </div>
+    <footer class="modal-foot">
+      <button class="btn" id="trimReset">Keep all</button>
+      <span class="grow"></span>
+      <button class="btn" id="trimCancel">Cancel</button>
+      <button class="btn yellow" id="trimSave"><svg class="i"><use href="#i-cut"/></svg>Save trim</button>
+    </footer>
+  </div>
+</div>
+
+<!-- quality preview -->
+<div class="mveil" id="pvVeil" hidden>
+  <div class="modal wide" id="pvBox" role="dialog" aria-modal="true" aria-labelledby="pvTitle" tabindex="-1">
+    <div class="cp-hazard" aria-hidden="true"></div>
+    <header class="modal-head">
+      <h2 id="pvTitle">PREVIEW</h2><span class="modal-sub" id="pvName"></span>
+      <button class="iconbtn" id="pvClose" aria-label="Close preview"><svg class="i"><use href="#i-x"/></svg></button>
+    </header>
+    <div class="pv-stage" id="pvStage">
+      <div class="pv-wait" id="pvWait">
+        <div class="pv-press" aria-hidden="true"><i class="pp-top"></i><i class="pp-slab"></i><i class="pp-base"></i></div>
+        <b id="pvMsg">Pressing a 5-second sample…</b>
+        <span id="pvSub">Same settings the whole video would get</span>
+        <div class="pv-bar"><i id="pvBar"></i></div>
+        <button class="btn small" id="pvStop">Stop</button>
+      </div>
+      <div class="pv-compare" id="pvCompare" hidden>
+        <div class="pv-zoom" id="pvZoomBox">
+          <img id="pvBefore" alt="The original frame">
+          <img id="pvAfter" alt="The same frame after pressing">
+        </div>
+        <div class="pv-divider" id="pvDivider" role="slider" tabindex="0" aria-label="Move the line to compare" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+        <span class="pv-tag l">ORIGINAL</span><span class="pv-tag r">PRESSED</span>
+      </div>
+    </div>
+    <div class="pv-stats" id="pvStats" hidden>
+      <div><span>Lands at</span><b id="pvSize"></b><small id="pvSizeSub"></small></div>
+      <div><span>Picture</span><b id="pvPic"></b><small id="pvPicSub"></small></div>
+      <div><span>Whole video takes</span><b id="pvTime"></b><small id="pvTimeSub"></small></div>
+    </div>
+    <footer class="modal-foot">
+      <button class="btn" id="pvPlay" hidden><svg class="i"><use href="#i-play"/></svg>Play the sample</button>
+      <button class="btn" id="pvZoom" hidden aria-pressed="false">Zoom 2×</button>
+      <span class="grow"></span>
+      <button class="btn" id="pvAgain" hidden>Preview again</button>
+      <button class="btn yellow" id="pvPress" hidden><svg class="i"><use href="#i-press"/></svg>Press it</button>
+    </footer>
   </div>
 </div>
 

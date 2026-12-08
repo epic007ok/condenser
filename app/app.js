@@ -9,7 +9,7 @@ const S = {
   jobs: [], prog: {}, sel: new Set(), focus: null,
   running: false, runTarget: 0, runIndex: 0, runTotal: 0,
   level: "Balanced", speed: "instant", drawer: false, maxmb: 5000, gpu: null,
-  disp: {}, est: {}, thumbs: {}, doneAt: {}, seen: new Set(),
+  disp: {}, est: {}, thumbs: {}, anims: {}, doneAt: {}, seen: new Set(),
 };
 let api = null;
 
@@ -31,6 +31,22 @@ function parts(n) {
   return [n >= 100 ? n.toFixed(0) : n.toFixed(1), u[i]];
 }
 const fmt = (n) => parts(n).join(" ");
+function fmtT(sec, tenths = true) {
+  sec = Math.max(0, sec || 0);
+  const h = Math.floor(sec / 3600), m = Math.floor(sec / 60) % 60, x = sec % 60;
+  const ss = tenths ? x.toFixed(1).padStart(4, "0") : String(Math.floor(x)).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+function parseT(txt) {
+  const p = String(txt).trim().split(":").map((x) => x.trim());
+  if (!p.length || p.length > 3 || p.some((x) => !/^\d+(\.\d+)?$/.test(x))) return NaN;
+  return p.reduce((a, x) => a * 60 + parseFloat(x), 0);
+}
+function aboutTime(sec) {
+  if (sec < 50) return `about ${Math.max(5, Math.round(sec / 5) * 5)} s`;
+  if (sec < 3600) return `about ${Math.max(1, Math.round(sec / 60))} min`;
+  return `about ${Math.floor(sec / 3600)} h ${Math.round((sec % 3600) / 60)} min`;
+}
 const pct = (a, b) => { const v = (1 - b / a) * 100; return v > 99 && v < 100 ? v.toFixed(1) : String(Math.max(0, Math.round(v))); };
 
 function el(tag, cls, text) {
@@ -137,21 +153,35 @@ function setOutDir(path) {
 /* -------------------------------------------------------------- thumbs */
 
 let thumbBusy = false;
+const moves = (j) => j.kind === "Video" || /\.gif$/i.test(j.name);
 async function pumpThumbs() {
   if (thumbBusy || !api || !S.prefs.thumbs) return;
   thumbBusy = true;
   try {
-    for (;;) {
+    for (;;) {   // stills first, so every row gets a picture quickly
       const j = S.jobs.find((x) => !(x.id in S.thumbs) && x.kind !== "File");
       if (!j) break;
       S.thumbs[j.id] = null;
       S.thumbs[j.id] = await api.thumb(j.id);
       if (S.thumbs[j.id]) { paintThumb(j.id); if (stageJob() === j) renderStage(); }
     }
+    for (;;) {   // then short moving clips for videos and GIFs
+      if (!S.prefs.motion_previews) break;
+      const j = S.jobs.find((x) => !(x.id in S.anims) && moves(x));
+      if (!j) break;
+      S.anims[j.id] = null;
+      S.anims[j.id] = await api.motion(j.id);
+      if (S.anims[j.id]) { paintThumb(j.id); if (stageJob() === j) renderStage(); }
+    }
   } finally { thumbBusy = false; }
 }
+/* the picture for a file: its moving clip, its still, or nothing */
+function picFor(id) {
+  if (!S.prefs.thumbs) return null;
+  return (S.prefs.motion_previews && S.anims[id]) || S.thumbs[id] || null;
+}
 function paintThumb(id) {
-  const url = S.prefs.thumbs ? S.thumbs[id] : null;
+  const url = picFor(id);
   document.querySelectorAll(`.item[data-id="${id}"] .thumb`).forEach((t) => {
     t.style.backgroundImage = url ? `url("${url}")` : "";
     t.classList.toggle("has-img", !!url);
@@ -196,7 +226,7 @@ function fillItem(li, j, where) {
   const sub = nm.children[1];
   if (where === "wait") {
     const dir = j.path.replace(/[\\/][^\\/]*$/, "");
-    sub.textContent = `${j.kind} · ${dir.split(/[\\/]/).pop() || dir}`;
+    sub.textContent = `${j.kind} · ${dir.split(/[\\/]/).pop() || dir}` + (j.trim ? ` · cut to ${fmtT(j.trim[0], false)}–${fmtT(j.trim[1], false)}` : "");
     sub.title = dir;
     sub.className = "";
     sz.className = "sz";
@@ -205,7 +235,7 @@ function fillItem(li, j, where) {
     btn.setAttribute("aria-label", "Remove " + j.name);
     btn.replaceChildren(icon("i-x"));
     btn.onclick = (e) => { e.stopPropagation(); removeJobs([j.id]); };
-    btn.disabled = S.running;
+    btn.disabled = false;
   } else {
     const [line, bad] = doneLine(j);
     sub.textContent = line;
@@ -223,7 +253,7 @@ function fillItem(li, j, where) {
     btn.onclick = (e) => { e.stopPropagation(); api.reveal(j.id); };
     btn.disabled = false;
   }
-  const tu = S.prefs.thumbs ? S.thumbs[j.id] : null;
+  const tu = picFor(j.id);
   th.style.backgroundImage = tu ? `url("${tu}")` : "";
   th.classList.toggle("has-img", !!tu);
 }
@@ -276,13 +306,14 @@ function setBusy() {
   go.querySelector("span").textContent = S.running ? "STOP" : "PRESS";
   go.querySelector("use").setAttribute("href", S.running ? "#i-stop" : "#i-press");
   go.disabled = false;
-  for (const id of ["add", "addFolder", "clear", "emptyAdd"]) $(id).disabled = S.running;
+  $("clear").disabled = S.running;   // adding stays open: new files join the queue
   document.querySelectorAll(".strip button, .strip input, .strip select").forEach((c) => { c.disabled = S.running; });
   $("belt").classList.toggle("run", S.running);
 }
 
 async function removeJobs(ids) {
-  if (S.running || !ids.length) return;
+  ids = ids.filter((i) => { const j = S.jobs.find((x) => x.id === i); return j && (!S.running || j.state === "queued"); });
+  if (!ids.length) return;
   await api.remove(ids);
   S.jobs = S.jobs.filter((j) => !ids.includes(j.id));
   ids.forEach((i) => S.sel.delete(i));
@@ -324,6 +355,7 @@ function renderStage() {
   const maxH = Math.max(40, ch - PLATE * 2 - HEAD);
   const slab = $("slab"), top = $("plateTop"), rod = $("rod"), line = $("targetLine"), tag = $("rideTag");
   const j = stageJob();
+  paintTools(j);
 
   const place = (slabH, closed) => {
     slab.style.height = slabH + "px";
@@ -384,7 +416,7 @@ function renderStage() {
   const slabH = Math.max(5, Math.round(ratio * maxH));
   slab.style.opacity = "1";
   slab.style.setProperty("--gap", (3 + 13 * ratio).toFixed(1) + "px");
-  const img = S.prefs.thumbs ? S.thumbs[j.id] : null;
+  const img = picFor(j.id);
   slab.classList.toggle("has-img", !!img);
   if (img) slab.style.setProperty("--img", `url("${img}")`); else slab.style.removeProperty("--img");
   const thin = slabH < 46;
@@ -415,6 +447,19 @@ function renderStage() {
   }
   $("capName").textContent = j.name;
   $("capSub").textContent = sub;
+}
+
+function paintTools(j) {
+  const can = !!j && (j.kind === "Video" || j.kind === "Audio") && j.state !== "working";
+  $("tools").hidden = !can;
+  if (!can) return;
+  $("previewBtn").hidden = j.kind !== "Video";
+  $("previewBtn").disabled = S.running;
+  $("trimBtn").classList.toggle("on", !!j.trim);
+  $("trimTag").hidden = !j.trim;
+  if (j.trim) $("trimTag").textContent = `${fmtT(j.trim[0], false)}–${fmtT(j.trim[1], false)}`;
+  $("trimBtn").dataset.id = j.id;
+  $("previewBtn").dataset.id = j.id;
 }
 
 function settle() {
@@ -650,24 +695,43 @@ async function installUpdate() {
 /* ---------------------------------------------------------------- prefs */
 
 const PREF_DEFAULTS = {
-  sound: true, volume: 70, accent: "yellow", ui_scale: 100, motion: "full",
+  sound: true, volume: 70, accent: "theme", ui_scale: 100, motion: "full",
   tips: true, tip_delay: 600, suffix: "_condensed", open_when_done: false,
   thumbs: true, confirm_clear: true, auto_update: true, guide_done: false,
+  theme: "foundry", context_menu: true, motion_previews: true,
 };
-const ACCENTS = {
-  yellow: ["#ffc400", "#ffd23f", "#2b2a22", "#343225", "rgba(255,196,0,.2)"],
-  orange: ["#ff7a1a", "#ff9447", "#2d2620", "#382d24", "rgba(255,122,26,.22)"],
-  lime: ["#a3e635", "#bbf05f", "#262a20", "#2e3424", "rgba(163,230,53,.2)"],
-  cyan: ["#22d3ee", "#5fe0f3", "#1f292b", "#243336", "rgba(34,211,238,.2)"],
-  pink: ["#ff5fa2", "#ff85b8", "#2c2227", "#372a30", "rgba(255,95,162,.22)"],
+const ACCENTS = {   // an accent lamp other than "theme" paints over the theme's own colour
+  yellow: ["#ffc400", "#ffd23f"], orange: ["#ff7a1a", "#ff9447"], lime: ["#a3e635", "#bbf05f"],
+  cyan: ["#22d3ee", "#5fe0f3"], pink: ["#ff5fa2", "#ff85b8"],
 };
+const THEMES = [
+  { id: "foundry", name: "Foundry", tag: "Hazard yellow on gunmetal" },
+  { id: "midnight", name: "Midnight", tag: "Ice blue, after hours" },
+  { id: "synthwave", name: "Synthwave", tag: "Neon sunset, 1986" },
+  { id: "blueprint", name: "Blueprint", tag: "Chalk lines on drafting blue" },
+  { id: "toxic", name: "Toxic", tag: "Acid green. Handle with care" },
+  { id: "copper", name: "Copper", tag: "Warm metal, old workshop" },
+  { id: "carbon", name: "Carbon", tag: "Pure black, pure white" },
+  { id: "daylight", name: "Daylight", tag: "Paper white, safety orange", light: true },
+  { id: "arctic", name: "Arctic", tag: "Cold light, cobalt blue", light: true },
+  { id: "sakura", name: "Sakura", tag: "Cherry blossom, plum ink", light: true },
+];
+const themeOf = (id) => THEMES.find((t) => t.id === id) || THEMES[0];
 S.prefs = { ...PREF_DEFAULTS };
+let chromeFor = "";
 
 function applyPrefs() {
   const p = S.prefs, root = document.documentElement.style;
-  const a = ACCENTS[p.accent] || ACCENTS.yellow;
-  root.setProperty("--yellow", a[0]); root.setProperty("--yellow-hi", a[1]);
-  root.setProperty("--yellow-tint", a[2]); root.setProperty("--yellow-tint-hi", a[3]); root.setProperty("--yellow-glow", a[4]);
+  const theme = themeOf(p.theme);
+  document.documentElement.dataset.theme = theme.id;
+  const a = ACCENTS[p.accent];
+  if (a) { root.setProperty("--accent-over", a[0]); root.setProperty("--accent-over-hi", a[1]); root.setProperty("--ink-over", "#17191b"); }
+  else for (const k of ["--accent-over", "--accent-over-hi", "--ink-over"]) root.removeProperty(k);
+  if (api && chromeFor !== theme.id) {   // the window's title bar follows the theme
+    chromeFor = theme.id;
+    const cs = getComputedStyle(document.documentElement);
+    api.set_chrome(cs.getPropertyValue("--rail").trim(), cs.getPropertyValue("--text").trim(), !theme.light);
+  }
   document.documentElement.style.zoom = p.ui_scale === 100 ? "" : String(p.ui_scale / 100);
   document.body.classList.toggle("calm", p.motion === "calm");
   completeSound.volume = Math.max(0, Math.min(1, p.volume / 100));
@@ -735,9 +799,75 @@ function paintPanel() {
   document.querySelectorAll(".cpanel .rocker").forEach(paintRocker);
   document.querySelectorAll(".cpanel .knob").forEach(paintKnob);
   document.querySelectorAll(".lamps button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.v === S.prefs.accent)));
+  paintThemes();
   $("cpSuffix").value = S.prefs.suffix;
   suffixExample();
 }
+/* ---------------------------------------------------------------- themes */
+
+function buildThemes() {
+  const grid = $("themeGrid");
+  for (const t of THEMES) {
+    const b = el("button", "theme-card");
+    b.setAttribute("role", "radio");
+    b.dataset.v = t.id;
+    b.setAttribute("aria-label", `${t.name}: ${t.tag}`);
+    b.innerHTML = `<span class="mini" data-theme="${t.id}" aria-hidden="true">
+        <span class="mn-strip"><i></i><i></i><i class="on"></i><i></i></span>
+        <span class="mn-floor"><span class="mn-col"><i></i><i></i><i></i></span>
+          <span class="mn-press"><i class="mn-cross"></i><i class="mn-post l"></i><i class="mn-post r"></i><i class="mn-rod"></i><i class="mn-plate"></i><i class="mn-slab"></i><i class="mn-base"></i></span>
+          <span class="mn-col done"><i></i><i></i></span></span>
+        <span class="mn-belt"><i></i></span><span class="mn-foot"><i></i></span></span>
+      <span class="theme-name"><span><b></b><small></small></span><span class="theme-lamp"></span></span>`;
+    b.querySelector(".theme-name b").textContent = t.name;
+    b.querySelector(".theme-name small").textContent = t.tag;
+    b.onclick = (e) => {
+      const r = b.getBoundingClientRect();
+      const kb = !e.clientX && !e.clientY;
+      switchTheme(t.id, kb ? r.left + r.width / 2 : e.clientX, kb ? r.top + r.height / 2 : e.clientY);
+    };
+    b.onkeydown = (e) => {
+      const cards = [...grid.children], i = cards.indexOf(b);
+      const cols = Math.max(1, Math.round(grid.clientWidth / b.offsetWidth));
+      const d = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: cols, ArrowUp: -cols }[e.key];
+      if (!d) return;
+      e.preventDefault();
+      const n = cards[(i + d + cards.length) % cards.length];
+      n.focus(); n.click();
+    };
+    grid.append(b);
+  }
+  $("themeShuffle").onclick = (e) => {
+    const others = THEMES.filter((t) => t.id !== S.prefs.theme);
+    const t = others[Math.floor(Math.random() * others.length)];
+    switchTheme(t.id, e.clientX || innerWidth / 2, e.clientY || innerHeight / 2);
+  };
+}
+function paintThemes() {
+  const cur = themeOf(S.prefs.theme).id;
+  document.querySelectorAll(".theme-card").forEach((c) => {
+    const on = c.dataset.v === cur;
+    c.setAttribute("aria-checked", String(on));
+    c.tabIndex = on ? 0 : -1;
+  });
+  $("themeNow").replaceChildren(document.createTextNode("In use: "), el("b", null, themeOf(cur).name));
+}
+function switchTheme(id, x, y) {
+  if (id === S.prefs.theme) return;
+  const go = () => { setPref("theme", id); paintThemes(); renderStage(); };
+  const calm = S.prefs.motion === "calm" || matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!document.startViewTransition || calm) { go(); return; }
+  const z = (S.prefs.ui_scale || 100) / 100;   // the page is zoomed; the reveal works in real pixels
+  x *= z; y *= z;
+  const t = document.startViewTransition(go);
+  t.ready.then(() => {
+    const r = Math.hypot(Math.max(x, innerWidth * z - x), Math.max(y, innerHeight * z - y));
+    document.documentElement.animate(
+      { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${r}px at ${x}px ${y}px)`] },
+      { duration: 760, easing: "cubic-bezier(.7, 0, .3, 1)", pseudoElement: "::view-transition-new(root)" });
+  }).catch(() => {});
+}
+
 let cpReturn = null;
 function openPanel() {
   cpReturn = document.activeElement;
@@ -760,8 +890,12 @@ function wirePanel() {
       const on = r.getAttribute("aria-checked") !== "true";
       setPref(r.dataset.pref, r.dataset.on ? (on ? r.dataset.on : r.dataset.off) : on);
       paintRocker(r);
-      if (r.dataset.pref === "thumbs") { renderAll(); renderStage(); if (on) pumpThumbs(); }
+      if (r.dataset.pref === "thumbs" || r.dataset.pref === "motion_previews") { renderAll(); renderStage(); if (on) pumpThumbs(); }
       if (r.dataset.pref === "auto_update" && on) checkUpdate();
+      if (r.dataset.pref === "context_menu") {
+        $("cmMsg").textContent = on ? "Adding…" : "Removing…";
+        api.set_context_menu(on).then((res) => { $("cmMsg").textContent = res.msg; });
+      }
     };
   });
   document.querySelectorAll(".cpanel .knob").forEach(wireKnob);
@@ -795,16 +929,284 @@ function wirePanel() {
   });
 }
 
+/* ------------------------------------------------------------- modals */
+
+function openModal(veil) {
+  veil.hidden = false;
+  requestAnimationFrame(() => veil.classList.add("on"));
+  hideTip();
+  veil.querySelector(".modal").focus({ preventScroll: true });
+}
+function closeModal(veil) {
+  veil.classList.remove("on");
+  setTimeout(() => { if (!veil.classList.contains("on")) veil.hidden = true; }, S.prefs.motion === "calm" ? 0 : 200);
+}
+function trapFocus(box, e) {
+  if (e.key !== "Tab") return;
+  const f = [...box.querySelectorAll("button, input, [tabindex='0']")].filter((x) => !x.disabled && x.offsetParent);
+  if (!f.length) return;
+  if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
+  else if (!e.shiftKey && document.activeElement === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+}
+
+/* ------------------------------------------------------------------ trim */
+
+const TR = { id: null, dur: 0, a: 0, b: 0, head: 0, video: false, busy: false, want: null, ret: null };
+const MIN_KEEP = 0.5;
+
+async function openTrim(id) {
+  const j = S.jobs.find((x) => x.id === id);
+  if (!j) return;
+  Object.assign(TR, { id, dur: 0, video: j.kind === "Video", ret: document.activeElement, want: null });
+  $("trimName").textContent = j.name;
+  $("trimFrame").src = "";
+  $("trimStrip").style.backgroundImage = "";
+  $("trimLoad").hidden = false;
+  $("trimLoad").textContent = j.kind === "Video" ? "Reading the video…" : "Reading the song…";
+  $("trimAudio").hidden = j.kind === "Video";
+  $("trimSave").disabled = true;
+  openModal($("trimVeil"));
+  const info = await api.media_info(id);
+  if (TR.id !== id) return;
+  if (!info || info.error) { closeTrim(); toast((info && info.error) || "Couldn't read that file.", true); return; }
+  TR.dur = info.duration;
+  [TR.a, TR.b] = info.trim || [0, info.duration];
+  TR.head = TR.a;
+  if (info.strip) $("trimStrip").style.backgroundImage = `url("${info.strip}")`;
+  if (!TR.video) $("trimLoad").hidden = true;
+  $("trimSave").disabled = false;
+  paintTrim();
+  showFrame(TR.a, true);
+}
+function closeTrim() {
+  TR.id = null;
+  closeModal($("trimVeil"));
+  TR.ret?.focus?.();
+}
+function paintTrim() {
+  if (!TR.dur) return;
+  const P = (t) => (t / TR.dur * 100).toFixed(3) + "%";
+  $("hStart").style.left = P(TR.a); $("hEnd").style.left = P(TR.b);
+  $("shadeL").style.width = P(TR.a); $("shadeR").style.width = P(TR.dur - TR.b);
+  $("trimWin").style.left = P(TR.a); $("trimWin").style.width = P(TR.b - TR.a);
+  $("trimHead").style.left = P(TR.head);
+  $("trimStamp").textContent = fmtT(TR.head);
+  for (const [id, v] of [["tStart", TR.a], ["tEnd", TR.b]]) {
+    if (document.activeElement !== $(id)) { $(id).value = fmtT(v); $(id).classList.remove("bad"); }
+  }
+  for (const [id, v] of [["hStart", TR.a], ["hEnd", TR.b]]) {
+    $(id).setAttribute("aria-valuemin", "0"); $(id).setAttribute("aria-valuemax", TR.dur.toFixed(1));
+    $(id).setAttribute("aria-valuenow", v.toFixed(1)); $(id).setAttribute("aria-valuetext", fmtT(v));
+  }
+  const len = TR.b - TR.a;
+  $("tLen").textContent = fmtT(len);
+  const t = targetBytes();
+  const gain = $("tGain");
+  gain.replaceChildren();
+  if (TR.video && t && len < TR.dur * 0.97) {
+    gain.append(document.createTextNode("At " + fmt(t) + " that's "), el("b", null, `${(TR.dur / len).toFixed(1)}×`), document.createTextNode(" the data per second"));
+  } else gain.textContent = len < TR.dur * 0.999 ? `of ${fmtT(TR.dur)}` : "The whole thing";
+}
+function showFrame(t, exact) {
+  TR.head = t;
+  paintTrim();
+  if (!TR.video) return;
+  TR.want = [t, exact];
+  pumpFrame();
+}
+async function pumpFrame() {
+  if (TR.busy) return;
+  while (TR.want && TR.id) {
+    const [t, exact] = TR.want;
+    TR.want = null;
+    TR.busy = true;
+    const id = TR.id;
+    let url = null;
+    try { url = await api.frame_at(id, t, exact); } catch (_) {}
+    TR.busy = false;
+    if (url && TR.id === id) { $("trimFrame").src = url; $("trimLoad").hidden = true; }
+  }
+}
+function setEdge(which, t, exact) {
+  t = t >= TR.dur - 0.05 ? TR.dur : Math.round(t * 10) / 10;   // tenths of a second, so the numbers add up
+  if (which === "a") TR.a = Math.max(0, Math.min(t, TR.b - MIN_KEEP));
+  else TR.b = Math.min(TR.dur, Math.max(t, TR.a + MIN_KEEP));
+  showFrame(which === "a" ? TR.a : TR.b, exact);
+}
+function wireTrim() {
+  const track = $("trimTrack");
+  const tAt = (x) => { const r = track.getBoundingClientRect(); return Math.max(0, Math.min(1, (x - r.left) / r.width)) * TR.dur; };
+  let drag = null;
+  track.addEventListener("pointerdown", (e) => {
+    if (!TR.dur) return;
+    const t = tAt(e.clientX);
+    drag = e.target.closest("#hStart") ? "a" : e.target.closest("#hEnd") ? "b" : Math.abs(t - TR.a) < Math.abs(t - TR.b) ? "a" : "b";
+    track.setPointerCapture(e.pointerId);
+    $(drag === "a" ? "hStart" : "hEnd").focus({ preventScroll: true });
+    setEdge(drag, t, false);
+  });
+  track.addEventListener("pointermove", (e) => { if (drag && track.hasPointerCapture(e.pointerId)) setEdge(drag, tAt(e.clientX), false); });
+  const end = () => { if (drag) { showFrame(drag === "a" ? TR.a : TR.b, true); drag = null; } };
+  track.addEventListener("pointerup", end);
+  track.addEventListener("pointercancel", end);
+  for (const [id, which] of [["hStart", "a"], ["hEnd", "b"]]) {
+    $(id).addEventListener("keydown", (e) => {
+      const v = which === "a" ? TR.a : TR.b, big = e.shiftKey ? 1 : 0.1;
+      const map = { ArrowRight: v + big, ArrowUp: v + big, ArrowLeft: v - big, ArrowDown: v - big,
+        PageUp: v + 5, PageDown: v - 5, Home: 0, End: TR.dur };
+      if (e.key in map) { e.preventDefault(); setEdge(which, map[e.key], true); }
+    });
+  }
+  for (const [id, which] of [["tStart", "a"], ["tEnd", "b"]]) {
+    const inp = $(id);
+    inp.addEventListener("change", () => {
+      const t = parseT(inp.value);
+      if (isNaN(t) || t < 0 || t > TR.dur + 0.05) { inp.classList.add("bad"); return; }
+      inp.classList.remove("bad");
+      setEdge(which, t, true);
+      inp.value = fmtT(which === "a" ? TR.a : TR.b);
+    });
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); inp.dispatchEvent(new Event("change")); } });
+  }
+  $("trimClose").onclick = closeTrim;
+  $("trimCancel").onclick = closeTrim;
+  $("trimReset").onclick = async () => {
+    const id = TR.id;
+    if (!id) return;
+    const r = await api.set_trim(id, null, null);
+    if (r.job) { upsert(r.job); renderAll(); }
+    closeTrim();
+    toast("Keeping the whole thing.");
+  };
+  $("trimSave").onclick = async () => {
+    const id = TR.id;
+    if (!id || !TR.dur) return;
+    const r = await api.set_trim(id, TR.a, TR.b);
+    if (r.error) { toast(r.error, true); return; }
+    upsert(r.job); S.focus = id; renderAll();
+    closeTrim();
+    toast(r.job.trim ? `Trimmed to ${fmtT(TR.b - TR.a)}: ${fmtT(TR.a, false)} to ${fmtT(TR.b, false)}.` : "Keeping the whole thing.");
+  };
+  $("trimVeil").addEventListener("mousedown", (e) => { if (e.target === $("trimVeil")) closeTrim(); });
+  $("trimBox").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.stopPropagation(); closeTrim(); }
+    else if (e.key === "Enter" && e.target.tagName !== "BUTTON") { e.preventDefault(); $("trimSave").click(); }
+    trapFocus($("trimBox"), e);
+  });
+  $("trimBtn").onclick = () => openTrim($("trimBtn").dataset.id);
+}
+
+/* --------------------------------------------------------------- preview */
+
+const PV = { id: null, ret: null };
+
+async function openPreview(id) {
+  if (!syncTarget()) { toast("Type a number for the target, like 25.", true); return; }
+  const j = S.jobs.find((x) => x.id === id);
+  if (!j) return;
+  if (!PV.id) PV.ret = document.activeElement;
+  PV.id = id;
+  $("pvName").textContent = j.name;
+  $("pvWait").hidden = false;
+  $("pvCompare").hidden = true;
+  $("pvStats").hidden = true;
+  for (const b of ["pvPlay", "pvZoom", "pvAgain", "pvPress"]) $(b).hidden = true;
+  $("pvStop").hidden = false;
+  $("pvBar").style.width = "0";
+  $("pvMsg").textContent = "Pressing a 5-second sample…";
+  const t = targetBytes();
+  $("pvSub").textContent = (t ? `Aiming for ${fmt(t)}` : `${S.level === "Maximum" ? "Max" : S.level} pressure`) + " · the same settings the whole video would get";
+  $("pvZoomBox").classList.remove("on");
+  $("pvZoom").setAttribute("aria-pressed", "false");
+  if ($("pvVeil").hidden) openModal($("pvVeil"));
+  const r = await api.preview(id, readSettings());
+  if (r.error) previewFailed(r.error);
+}
+function previewFailed(msg) {
+  $("pvMsg").textContent = "Couldn't make a preview";
+  $("pvSub").textContent = msg;
+  $("pvStop").hidden = true;
+  $("pvAgain").hidden = false;
+}
+function closePreview() {
+  if (!PV.id) return;
+  PV.id = null;
+  api.preview_cancel();
+  closeModal($("pvVeil"));
+  PV.ret?.focus?.();
+}
+async function showPreview() {
+  const r = await api.preview_result();
+  if (!r || !PV.id) return;
+  const p = r.plan, t = targetBytes();
+  $("pvBefore").src = r.before || "";
+  $("pvAfter").src = r.after || "";
+  setSplit(50);
+  $("pvWait").hidden = true;
+  $("pvCompare").hidden = false;
+  $("pvStats").hidden = false;
+  $("pvSize").textContent = "≈ " + fmt(r.est_size);
+  $("pvSizeSub").textContent = t ? `limit ${fmt(t)} · was ${fmt(r.src_size)}` : `−${pct(r.src_size, r.est_size)}% · was ${fmt(r.src_size)}`;
+  $("pvPic").textContent = `${p.width}×${p.height}`;
+  $("pvPicSub").textContent = `${Math.round(p.fps)} fps · ${p.codec}` + (p.passes === 2 ? " · two careful passes" : p.gpu ? " · graphics chip" : "");
+  $("pvTime").textContent = aboutTime(r.est_seconds);
+  $("pvTimeSub").textContent = `The 5-second sample took ${r.sample_seconds} s`;
+  for (const b of ["pvPlay", "pvZoom", "pvAgain", "pvPress"]) $(b).hidden = false;
+  $("pvDivider").focus({ preventScroll: true });
+}
+function setSplit(v) {
+  v = Math.max(0, Math.min(100, v));
+  $("pvCompare").style.setProperty("--split", v + "%");
+  $("pvDivider").setAttribute("aria-valuenow", String(Math.round(v)));
+  $("pvDivider").setAttribute("aria-valuetext", `${Math.round(v)}% original, ${100 - Math.round(v)}% pressed`);
+}
+function wirePreview() {
+  const cmp = $("pvCompare");
+  const at = (e) => { const r = cmp.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * 100, (e.clientY - r.top) / r.height * 100]; };
+  let dragging = false;
+  cmp.addEventListener("pointerdown", (e) => { dragging = true; cmp.setPointerCapture(e.pointerId); setSplit(at(e)[0]); });
+  cmp.addEventListener("pointermove", (e) => {
+    const [x, y] = at(e);
+    if (!$("pvZoomBox").classList.contains("on")) { $("pvZoomBox").style.setProperty("--zx", x + "%"); $("pvZoomBox").style.setProperty("--zy", y + "%"); }
+    if (dragging && cmp.hasPointerCapture(e.pointerId)) setSplit(x);
+  });
+  cmp.addEventListener("pointerup", () => { dragging = false; });
+  $("pvDivider").addEventListener("keydown", (e) => {
+    const v = parseFloat(cmp.style.getPropertyValue("--split")) || 50;
+    const d = { ArrowLeft: -2, ArrowRight: 2, PageDown: -10, PageUp: 10 }[e.key];
+    if (d) { e.preventDefault(); setSplit(v + d); }
+    if (e.key === "Home") setSplit(0);
+    if (e.key === "End") setSplit(100);
+  });
+  $("pvZoom").onclick = () => {
+    const on = !$("pvZoomBox").classList.contains("on");
+    $("pvZoomBox").classList.toggle("on", on);
+    $("pvZoom").setAttribute("aria-pressed", String(on));
+    $("pvZoom").textContent = on ? "Zoom out" : "Zoom 2×";
+  };
+  $("pvPlay").onclick = async () => { if (!(await api.preview_open())) toast("The sample is gone. Preview again.", true); };
+  $("pvAgain").onclick = () => PV.id && openPreview(PV.id);
+  $("pvPress").onclick = () => { closePreview(); press(); };
+  $("pvStop").onclick = closePreview;
+  $("pvClose").onclick = closePreview;
+  $("pvVeil").addEventListener("mousedown", (e) => { if (e.target === $("pvVeil")) closePreview(); });
+  $("pvBox").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.stopPropagation(); closePreview(); }
+    trapFocus($("pvBox"), e);
+  });
+  $("previewBtn").onclick = () => openPreview($("previewBtn").dataset.id);
+}
+
 /* -------------------------------------------------------------- tutorial */
 
 const TOUR = [
   { t: "Welcome to Condenser", x: "It shrinks videos, photos and music so they fit anywhere you need to send them. This tour takes about 30 seconds." },
-  { sel: [".grp.target"], t: "Pick a size limit", x: "Type a size, or tap a common one like 25. Switch between KB, MB and GB with the unit button. Off just makes files smaller." },
+  { sel: [".grp.target"], t: "Pick a size limit", x: "Type a size, or tap a preset like Discord or Email. Switch between KB, MB and GB with the unit button. Off just makes files smaller." },
   { sel: ["#level", "#speed"], t: "Pressure and speed", x: "Pressure trades size for quality. Instant uses your graphics chip and finishes in seconds; small targets get two careful passes so they stay sharp. Best quality takes longer." },
-  { sel: [".col.waiting"], t: "Load the belt", x: "Drop files anywhere on the window, or use Add files. Videos, photos, audio and anything else, up to 5,000 MB each." },
+  { sel: [".col.waiting"], t: "Load the belt", x: "Drop files or whole folders on the window, even while it's pressing: they join the queue. Click a video to trim it or preview the quality first." },
   { sel: ["#go"], t: "Press", x: "Finished files land in Done, saved next to the originals with a name ending. Your originals are never touched." },
   { sel: ["#share"], t: "Share by code", x: "Get a 6-digit code. Phones scan the QR code; another computer types the code in Share › Receive." },
-  { sel: ["#settingsBtn"], t: "Make it yours", x: "Sounds, colours, these explainers and this tutorial live in Settings. Hover over any button for a moment to see what it does." },
+  { sel: ["#settingsBtn"], t: "Make it yours", x: "Nine themes, sounds, these explainers and this tutorial live in Settings. Hover over any button for a moment to see what it does." },
 ];
 const T = { i: 0, on: false, ret: null };
 
@@ -883,10 +1285,14 @@ const TIPS = {
   "#targetBox": "Videos and photos are pressed to land just under this size. Leave it Off to just make them smaller.",
   "#unit": "Switch the target between KB, MB and GB.",
   '.chip[data-mb="10"]': "10 MB: Discord without Nitro",
-  '.chip[data-mb="25"]': "25 MB: most email attachments",
+  '.chip[data-mb="25"]': "25 MB: Gmail and most email attachments",
   '.chip[data-mb="50"]': "50 MB: Discord Nitro Basic",
-  '.chip[data-mb="100"]': "100 MB: big uploads that still send quickly",
+  '.chip[data-mb="100"]': "100 MB: WhatsApp videos",
   '.chip[data-mb="500"]': "500 MB: Discord Nitro",
+  "#trimBtn": "Keep only part of this video or song. A shorter clip gets more data per second, so it looks better at the same size.",
+  "#previewBtn": "Press a 5-second piece with these settings and compare it with the original before pressing the whole video.",
+  "#themeShuffle": "Jump to a random theme",
+  "#pvPlay": "Open the 5-second sample in your video player to see it moving",
   '.chip[data-mb=""]': "No limit. Files just get smaller, using Pressure.",
   '#level [data-v="Light"]': "Best quality, smaller savings",
   '#level [data-v="Balanced"]': "Good quality, big savings",
@@ -898,12 +1304,12 @@ const TIPS = {
   "#imgfmt": "Auto keeps photos as JPEG and screenshots as PNG. WebP and AVIF are smaller, but not every app opens them.",
   ".switch:has(#fps)": "60 fps video takes a lot of space. Capping at 30 saves plenty and still looks smooth.",
   "#outdir": "Where pressed files go. Normally right next to the originals.",
-  "#add": "Add files to the belt (Ctrl+O)",
-  "#addFolder": "Add every video, photo and song in a folder",
+  "#add": "Add files to the belt (Ctrl+O). Works while pressing too: they join the queue.",
+  "#addFolder": "Add every video, photo and song in a folder. You can also drop folders on the window.",
   "#share": "Send files to phones and computers on your Wi-Fi, by code",
   "#clear": "Empty the belt. Your files stay where they are.",
   "#go": "Press everything waiting on the belt",
-  "#settingsBtn": "Settings: sounds, colours, explainers, the tutorial and updates",
+  "#settingsBtn": "Settings: themes, sounds, explainers, the right-click menu and updates",
   "#wifiToggle": "Make a 6-digit code that lets devices on this Wi-Fi see these files",
   "#recvAll": "Download every file into your Received folder",
   "#gdrive": "Copy the files into Google Drive, or open Drive in your browser",
@@ -1005,6 +1411,18 @@ const H = {
     else api.add_paths(e.paths).then(handleAdded);
   },
   "jobs-added"(e) { e.jobs.forEach(upsert); renderAll(); pumpThumbs(); },
+  incoming(e) {   // files sent over from Explorer/Finder's right-click menu
+    handleAdded(e.res);
+    const n = (e.res.added || []).length;
+    if (n) toast(`${n} file${n > 1 ? "s" : ""} added${S.running ? " to the queue" : ""}.`);
+  },
+  preview(e) {
+    if (!PV.id) return;
+    if (e.stage === "progress") $("pvBar").style.width = (e.frac * 100).toFixed(1) + "%";
+    else if (e.stage === "frames") { $("pvBar").style.width = "100%"; $("pvMsg").textContent = "Lining up the same frame from both…"; }
+    else if (e.stage === "error") previewFailed(e.message);
+    else if (e.stage === "done") showPreview();
+  },
   "share-log"(e) { logLine(e.msg); },
   "share-hint"(e) { $("otherHint").textContent = e.msg; },
   recv(e) { setRecvCard(e.id, e); },
@@ -1119,15 +1537,15 @@ function wire() {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && S.drawer) closeDrawer();
     if ((e.ctrlKey || e.metaKey) && e.key === "," && !T.on) { e.preventDefault(); openPanel(); }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o" && !S.running) { e.preventDefault(); add(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") { e.preventDefault(); add(); }
   });
 
   let depth = 0;
   const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
   const veil = (on) => {
-    $("dropText").textContent = S.drawer ? "Drop to send" : S.running ? "Wait for the press to finish" : "Drop to load the belt";
+    $("dropText").textContent = S.drawer ? "Drop to send" : S.running ? "Drop to join the queue" : "Drop to load the belt";
     $("dropveil").classList.toggle("on", on);
-    const load = on && !S.drawer && !S.running;
+    const load = on && !S.drawer;
     $("machine").classList.toggle("hot", load);
     document.querySelector(".col.waiting").classList.toggle("hot", load);
   };
@@ -1154,6 +1572,7 @@ async function init() {
     $("add").title = "Add files (⌘O)";
     $("bt").innerHTML = '<svg class="i"><use href="#i-share"/></svg>AirDrop';
     $("netHint").textContent = "If your Mac asks to allow incoming connections, click Allow.";
+    $("cmText").textContent = '"Compress with Condenser" in Finder\'s Quick Actions';
   }
   $("maxmb").textContent = st.max_mb.toLocaleString();
   const s = st.settings;
@@ -1186,7 +1605,10 @@ async function init() {
 }
 
 wire();
+buildThemes();
 wirePanel();
+wireTrim();
+wirePreview();
 wireTour();
 wireTips();
 setLevel("Balanced");

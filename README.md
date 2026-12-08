@@ -19,6 +19,16 @@ Download the zip for your Mac, double-click it and drag **Condenser** into Appli
 
 Condenser checks this repo when it opens. When a newer build is out, an **Update** button appears at the bottom; click it and Condenser downloads the new version, swaps itself in and restarts. Turn the check off, or run it now, in the control panel (gear icon, or Ctrl+, / Cmd+,).
 
+## Handy extras
+
+- **Size presets**: one click for Discord (10 MB), Email (25 MB), Nitro Basic (50 MB), WhatsApp (100 MB) and Nitro (500 MB).
+- **Trim**: click a video or song, then Trim, and drag the handles to keep only the part you want. A shorter clip gets more data per second, so it looks better at the same size.
+- **Preview 5 s**: presses a 5-second piece with your settings and shows it next to the original with a slider, plus how big the file will be and how long the whole video will take.
+- **A queue**: drop files or whole folders on the window, even while it's pressing. They join the line.
+- **Right-click > Compress with Condenser**: in File Explorer (on Windows 11 it's under Show more options) and in Finder's Quick Actions. Switch it off in Settings.
+- **Moving previews**: videos and GIFs play on the belt and the press. Switch it off in Settings.
+- **Ten themes** in Settings, from Foundry to Synthwave, Blueprint and Sakura.
+
 ## Sharing by code
 
 Open **Share**, add files and click **Get a share code**. On the other device:

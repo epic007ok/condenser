@@ -69,4 +69,56 @@ run(clip, target_mb=2, speed="best")       # two-pass CPU
 run(clip, target_mb=0.6, codec="auto")     # tight: Auto picks H.265 and two CPU passes
 run(song)
 run(photo, target_mb=0.5)
+
+
+def check(label, ok, detail=""):
+    global failed
+    print(("OK  " if ok else "FAIL"), label, detail)
+    failed |= not ok
+
+
+def length(path):
+    r = subprocess.run([ff, "-hide_banner", "-i", path], capture_output=True, text=True)
+    import re
+    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", r.stderr)
+    return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0
+
+
+O = lambda **k: c.Options(**{**dict(level="Balanced", codec="auto", max_res="auto", fps_cap=None, target_mb=0,
+                                     out_dir=out, speed="instant", img_format="auto"), **k})
+# trim: only 2 s to 5 s of the clip, fitted to a target
+job = c.Job(path=clip, kind="Video", size=os.path.getsize(clip), trim=(2.0, 5.0))
+r = e.condense(job, O(target_mb=1), lambda *a: None)
+check("trimmed video", abs(length(r) - 3.0) < 0.3 and os.path.getsize(r) <= c.MB, f"{length(r):.2f} s, {c.fmt_size(os.path.getsize(r))}")
+job = c.Job(path=song, kind="Audio", size=os.path.getsize(song), trim=(1.0, 4.0))
+r = e.condense(job, O(), lambda *a: None)
+check("trimmed song", abs(length(r) - 3.0) < 0.3, f"{length(r):.2f} s")
+# the quality preview's 5-second sample
+job = c.Job(path=clip, kind="Video", size=os.path.getsize(clip))
+r = e._video(job, O(target_mb=0.6), lambda *a: None, sample=5)
+check("5-second sample", abs(length(r) - 5.0) < 0.3, f"{length(r):.2f} s, plan {e.last_plan}")
+os.remove(r)
+# pictures for the trim window and the belt
+check("filmstrip", bool(e.filmstrip(clip, 8.0)))
+check("frame", bool(e.frame(clip, 3.0)))
+m = e.motion(clip, "Video")
+check("moving preview", bool(m), m and f"{m[1]}, {len(m[0])} bytes")
+gif = make("spin.gif", ["-f", "lavfi", "-i", "testsrc2=s=200x150:r=10:d=2"])
+check("GIF preview", bool(e.motion(gif, "Image")))
+
+# Mac: the Finder Quick Action is a valid workflow that runs
+if sys.platform == "darwin":
+    services = tempfile.mkdtemp()
+    marker = os.path.join(d, "qa.txt")
+    c.mac_quick_action(True, None, services, command=f'for f in "$@"; do echo "$f" >> "{marker}"; done')
+    wf = os.path.join(services, "Compress with Condenser.workflow")
+    lint = subprocess.run(["plutil", "-lint", os.path.join(wf, "Contents", "Info.plist"),
+                           os.path.join(wf, "Contents", "document.wflow")], capture_output=True, text=True)
+    check("Quick Action plists", lint.returncode == 0, lint.stdout.strip())
+    try:
+        run_ = subprocess.run(["automator", "-i", photo, wf], capture_output=True, text=True, timeout=60)
+        got = open(marker).read() if os.path.exists(marker) else ""
+        print("INFO Quick Action run:", run_.returncode, (run_.stderr or "").strip()[-300:], "->", got.strip() or "(nothing)")
+    except Exception as x:  # informational: automator may not run on CI machines
+        print("INFO Quick Action run skipped:", x)
 sys.exit(1 if failed else 0)
