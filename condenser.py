@@ -417,8 +417,8 @@ class Engine:
         if self.cancel_event.is_set():
             raise Cancelled()
         if proc.returncode != 0:
-            msg = [e for e in errors if e.strip()]
-            raise RuntimeError(msg[-1] if msg else f"ffmpeg failed ({proc.returncode})")
+            msg = list(dict.fromkeys(e.strip() for e in errors if e.strip()))
+            raise RuntimeError(" / ".join(msg[-2:]) if msg else f"ffmpeg failed ({proc.returncode})")
 
     def cancel(self):
         self.cancel_event.set()
