@@ -26,6 +26,7 @@ e.ffmpeg, e.ffprobe = ff, None
 print("ffmpeg:", ff)
 print("encoders in this ffmpeg:", {k: e.has_encoder(k) for k in ("h264_videotoolbox", "h264_amf", "h264_nvenc", "h264_qsv")})
 print("hardware encoder that works here:", e.gpu() or "none (CPU will be used)")
+print("H.265 for tight targets:", "libx265" if e.has_encoder("libx265") else "missing, H.264 is used instead")
 
 d = tempfile.mkdtemp()
 out = os.path.join(d, "out")
@@ -65,6 +66,7 @@ run(clip)                                  # quality mode (hardware -q:v when av
 run(clip, target_mb=2)                     # fit a target
 run(clip, target_mb=2, codec="libx265")    # H.265
 run(clip, target_mb=2, speed="best")       # two-pass CPU
+run(clip, target_mb=0.6, codec="auto")     # tight: Auto picks H.265 and two CPU passes
 run(song)
 run(photo, target_mb=0.5)
 sys.exit(1 if failed else 0)

@@ -101,6 +101,7 @@ LEVEL_HELP = {
     "Maximum": "Smallest files, visible quality loss",
 }
 CODECS = {
+    "Auto - H.265 when the target is tight": "auto",
     "H.264 - plays everywhere": "libx264",
     "H.265 - ~40% smaller, slower": "libx265",
 }
@@ -459,7 +460,7 @@ class Engine:
 
     # -- video
 
-    def _audio_plan(self, streams, kbps):
+    def _audio_plan(self, streams, kbps, mono=False):
         """ffmpeg args for the audio tracks plus the total kbps they will use.
         Tracks that are already AAC/MP3 at or under the wanted rate are
         copied untouched, so they lose nothing."""
@@ -468,17 +469,25 @@ class Engine:
         args, total = [], 0
         for i, a in enumerate(streams):
             ch = a.get("channels") or 2
-            want = kbps if ch >= 2 else max(64, int(kbps * 0.7) // 16 * 16)
+            one = mono or ch < 2
+            want = kbps if not one or mono else max(32, int(kbps * 0.7) // 16 * 16)
             src = int(to_float(a.get("bit_rate")) / 1000)
-            if a.get("codec_name") in ("aac", "mp3") and 0 < src <= want * 1.1:
+            if a.get("codec_name") in ("aac", "mp3") and 0 < src <= want * 1.1 and (ch < 2 or not mono):
                 args += [f"-c:a:{i}", "copy"]
                 total += src
             else:
                 args += [f"-c:a:{i}", "aac", f"-b:a:{i}", f"{want}k"]
-                if ch > 2:
+                if mono and ch > 1:
+                    args += [f"-ac:a:{i}", "1"]
+                elif ch > 2:
                     args += [f"-ac:a:{i}", "2"]
                 total += want
         return args, total
+
+    # bits per pixel per frame each encoder needs, used to pick the size. Measured with VMAF on
+    # grainy, detailed 1080p60 footage: a bigger picture with some softness beats a tiny sharp one
+    BPP = {"libx264": 0.030, "libx265": 0.018, "h264_hw": 0.045, "hevc_hw": 0.030}
+    RUNGS = (2160, 1440, 1080, 900, 720, 576, 540, 480, 432, 360, 288, 240)
 
     def _video(self, job, opts, report):
         if opts.target_mb and job.size <= opts.target_mb * MB:
@@ -493,43 +502,63 @@ class Engine:
         auds = [s for s in streams if s.get("codec_type") == "audio"]
         duration = to_float(info.get("format", {}).get("duration")) or to_float(v.get("duration"))
         lvl = LEVELS[opts.level]
-        family = "hevc" if opts.codec == "libx265" else "h264"
-        cpu_codec = opts.codec if self.has_encoder(opts.codec) else "libx264"
-        if cpu_codec == "libx264":
-            family = "hevc" if family == "hevc" and self.gpu().get("hevc") else "h264"
-        gpu = self.gpu().get(family) if opts.speed == "instant" else None
-
         w, h = int(v.get("width") or 0), int(v.get("height") or 0)
         fps = to_rate(v.get("avg_frame_rate")) or to_rate(v.get("r_frame_rate")) or 30.0
         fps_out = opts.fps_cap if opts.fps_cap and fps > opts.fps_cap + 0.5 else fps
         target = opts.target_mb * MB if opts.target_mb else 0
+        short = min(w, h) if w and h else 0
 
         # bitrate budget (target mode)
-        v_kbps = 0
+        v_kbps, tight = 0, False
         if target:
             if not duration:
                 raise RuntimeError("Can't read video length for target size")
             total_kbps = target * 8 / 1000 * 0.955 / duration  # room for the container
-            a_want = int(min(lvl["audio"], max(64, total_kbps * 0.12)))
-            audio, a_kbps = self._audio_plan(auds, a_want)
+            if total_kbps < 160:
+                a_want = 32
+            elif total_kbps < 300:
+                a_want = 48
+            elif total_kbps < 600:
+                a_want = 64
+            else:
+                a_want = int(min(lvl["audio"], max(64, total_kbps * 0.12)))
+            audio, a_kbps = self._audio_plan(auds, a_want, mono=total_kbps < 160)
             v_kbps = int(total_kbps - a_kbps)
-            if v_kbps < 80:
+            if v_kbps < 60:
                 raise RuntimeError(f"{fmt_size(opts.target_mb * MB)} is too small for a {fmt_dur(duration)} video")
+            # tight: the budget can't feed the original picture, so every bit has to count
+            tight = bool(w and h and v_kbps * 1000 / (w * h * fps_out) < 0.10)
+            # very tight: even a 540p picture would starve, so halve 60 fps to give each frame twice
+            # the bits (measured: +15 VMAF at 10 min in 30 MB). With more room, keep the smooth motion
+            if tight and fps_out > 31:
+                k = min(short, 540) / short  # the picture scaled to 540p
+                if v_kbps * 1000 / (w * k * h * k * fps_out) < 0.02:
+                    half = fps_out / 2
+                    fps_out = half if 23 < half <= 31 else 30.0
         else:
             audio, a_kbps = self._audio_plan(auds, lvl["audio"])
 
+        # codec: Auto goes to H.265 when the budget is tight, where it looks far better
+        want = opts.codec if opts.codec in ("libx264", "libx265") else ("libx265" if tight else "libx264")
+        cpu_codec = want if self.has_encoder(want) else "libx264"
+        family = "hevc" if want == "libx265" else "h264"
+        if cpu_codec == "libx264":
+            family = "hevc" if family == "hevc" and self.gpu().get("hevc") else "h264"
+        # graphics chips go blocky at low bitrates: tight budgets always use the CPU, in two passes
+        gpu = self.gpu().get(family) if opts.speed == "instant" and not tight else None
+        two_pass = bool(target) and (tight or opts.speed == "best")
+
         # resolution: "auto" picks the largest size the bitrate can feed well
-        short = min(w, h) if w and h else 0
         cap = opts.max_res
         if cap == "auto":
             cap = None
             if target and short:
-                bpp = 0.03 if family == "hevc" else 0.045
-                for c in (2160, 1440, 1080, 720, 540, 480, 360):
+                bpp = self.BPP[cpu_codec] if not gpu else self.BPP[family + "_hw"]
+                for c in self.RUNGS:
                     if c > short:
                         continue
                     sw, sh = (w * c / short, h * c / short)
-                    if v_kbps * 1000 / (sw * sh * fps_out) >= bpp or c == 360:
+                    if v_kbps * 1000 / (sw * sh * fps_out) >= bpp or c == self.RUNGS[-1]:
                         cap = c if c < short else None
                         break
             elif short > 1080 and opts.level != "Light":
@@ -553,89 +582,111 @@ class Engine:
 
         vf = []
         if scale_needed:
-            vf.append(f"scale='if(gt(iw,ih),-2,{cap})':'if(gt(iw,ih),{cap},-2)'")
+            vf.append(f"scale='if(gt(iw,ih),-2,{cap})':'if(gt(iw,ih),{cap},-2)':flags=lanczos")
         else:
             vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
         if fps_out != fps:
-            vf.append(f"fps={opts.fps_cap}")
+            vf.append(f"fps={fps_out:.6g}")
+        gop = max(1, round(fps_out * 10))  # a keyframe every 10 s: fewer bits spent on refreshes
+        min_gop = max(1, round(fps_out))
+        hw_decode = [True]
 
         def encode(codec, kbps, span=(0.0, 1.0)):
             hw = codec.endswith(("_amf", "_nvenc", "_qsv", "_videotoolbox"))
+            pre = ["-hwaccel", "auto"] if hw_decode[0] and short > 1080 else []
             args = ["-vf", ",".join(vf + ["format=nv12" if hw else "format=yuv420p"]), "-c:v", codec]
+            x265 = ["log-level=error"]
             if codec.startswith("hevc") or codec == "libx265":
                 args += ["-tag:v", "hvc1"]
+            if codec == "libx264":
+                args += ["-profile:v", "high", "-aq-mode", "3", "-g", str(gop), "-keyint_min", str(min_gop)]
             if codec == "libx265":
-                args += ["-x265-params", "log-level=error"]
+                x265 += ["aq-mode=3", f"keyint={gop}", f"min-keyint={min_gop}"]
+            if kbps and two_pass and not hw:
+                # two passes: the most accurate size and the best looking
+                # small outputs encode fast, so tight budgets can afford the slower presets
+                slow = opts.speed == "best"
+                preset = ({"libx264": "veryslow", "libx265": "medium"} if slow and tight else
+                          {"libx264": "slow", "libx265": "fast"}).get(codec, "medium")
+                with tempfile.TemporaryDirectory(prefix="condenser_", ignore_cleanup_errors=True) as td:
+                    if codec == "libx265":
+                        p = ["-x265-params", ":".join(x265 + ["pass=1", "stats=pass.log"])]
+                        q = ["-x265-params", ":".join(x265 + ["pass=2", "stats=pass.log"])]
+                    else:
+                        p = ["-pass", "1", "-passlogfile", "pass"]
+                        q = ["-pass", "2", "-passlogfile", "pass"]
+                    mid = span[0] + (span[1] - span[0]) * 0.4
+                    self.run_ffmpeg([*pre, "-i", job.path, "-map", "0:v:0", *args, "-preset", preset,
+                                     "-b:v", f"{kbps}k", *p, "-an", "-f", "null", os.devnull],
+                                    duration, report, span=(span[0], mid), cwd=td)
+                    self.run_ffmpeg([*pre, "-i", job.path, *maps, *args, "-preset", preset,
+                                     "-b:v", f"{kbps}k", *q, *audio, *tail],
+                                    duration, report, span=(mid, span[1]), cwd=td, project=True)
+                return
+            if codec == "libx265":
+                args += ["-x265-params", ":".join(x265)]
             if kbps:
                 rate = ["-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.3)}k", "-bufsize", f"{kbps * 2}k"]
                 if codec.endswith("_amf"):
                     args += ["-quality", "balanced", "-rc", "vbr_peak", *rate]
                 elif codec.endswith("_nvenc"):
-                    args += ["-preset", "p4", "-rc", "vbr", *rate]
+                    args += ["-preset", "p5", "-rc", "vbr", "-spatial-aq", "1", *rate]
                 elif codec.endswith("_qsv"):
-                    args += ["-preset", "faster", *rate]
+                    args += ["-preset", "medium", *rate]
                 elif codec.endswith("_videotoolbox"):
                     args += ["-realtime", "0", *rate]
-                elif opts.speed == "best":
-                    # two passes at the slower preset: the most accurate and the best looking
-                    with tempfile.TemporaryDirectory(prefix="condenser_", ignore_cleanup_errors=True) as td:
-                        p = (["-pass", "1", "-passlogfile", "pass"] if codec == "libx264"
-                             else ["-x265-params", "log-level=error:pass=1:stats=pass.log"])
-                        q = (["-pass", "2", "-passlogfile", "pass"] if codec == "libx264"
-                             else ["-x265-params", "log-level=error:pass=2:stats=pass.log"])
-                        base = [a for a in args if a not in ("-x265-params", "log-level=error")]
-                        mid = span[0] + (span[1] - span[0]) / 2
-                        self.run_ffmpeg(["-i", job.path, "-map", "0:v:0", *base, "-preset", "medium",
-                                         "-b:v", f"{kbps}k", *p, "-an", "-f", "null", os.devnull],
-                                        duration, report, span=(span[0], mid), cwd=td)
-                        self.run_ffmpeg(["-i", job.path, *maps, *base, "-preset", "medium",
-                                         "-b:v", f"{kbps}k", *q, *audio, *tail],
-                                        duration, report, span=(mid, span[1]), cwd=td, project=True)
-                    return
                 else:
-                    args += ["-preset", "veryfast", *rate]
+                    args += ["-preset", "fast", *rate]
             else:
                 q = lvl["hwq"]
                 if codec.endswith("_amf"):
                     args += ["-quality", "balanced", "-rc", "cqp", "-qp_i", str(q), "-qp_p", str(q + 1), "-qp_b", str(q + 3)]
                 elif codec.endswith("_nvenc"):
-                    args += ["-preset", "p4", "-rc", "vbr", "-cq", str(q), "-b:v", "0"]
+                    args += ["-preset", "p5", "-rc", "vbr", "-cq", str(q), "-b:v", "0", "-spatial-aq", "1"]
                 elif codec.endswith("_qsv"):
-                    args += ["-preset", "faster", "-global_quality", str(q)]
+                    args += ["-preset", "medium", "-global_quality", str(q)]
                 elif codec.endswith("_videotoolbox"):
                     # constant quality (Apple Silicon): quantizer 22/26/31 -> 68/58/46 on its 1-100 scale
                     args += ["-realtime", "0", "-q:v", str(round(max(30, min(80, 123 - q * 2.5))))]
                 else:
                     crf = lvl["x264"] if codec == "libx264" else lvl["x265"]
-                    args += ["-preset", "medium" if opts.speed == "best" else "veryfast", "-crf", str(crf)]
-            self.run_ffmpeg(["-i", job.path, *maps, *args, *audio, *tail],
+                    args += ["-preset", "medium" if opts.speed == "best" else "fast", "-crf", str(crf)]
+            self.run_ffmpeg([*pre, "-i", job.path, *maps, *args, *audio, *tail],
                             duration, report, span=span, project=True)
+
+        def encode_safely(codec, kbps, span=(0.0, 1.0)):
+            try:
+                encode(codec, kbps, span)
+            except RuntimeError:
+                if not (hw_decode[0] and short > 1080) or self.cancel_event.is_set():
+                    raise
+                hw_decode[0] = False  # the graphics chip couldn't decode this file: decode on the CPU
+                encode(codec, kbps, span)
 
         codec = gpu or cpu_codec
         try:
-            encode(codec, v_kbps)
+            encode_safely(codec, v_kbps)
         except RuntimeError:
             if codec == cpu_codec or self.cancel_event.is_set():
                 raise
             codec = cpu_codec  # the GPU refused this file: do it on the CPU instead
-            encode(codec, v_kbps)
+            encode_safely(codec, v_kbps)
 
-        # single-pass encoders can land a little high: tighten and redo
+        # encoders can land a little high: tighten and redo
         budget = v_kbps
-        for attempt in range(4):
+        for attempt in range(5):
             size = os.path.getsize(out)
             if not target or size <= target or self.cancel_event.is_set():
                 break
-            if attempt == 2:
-                if codec == cpu_codec:
-                    break
+            tighter = int(v_kbps * target / size * 0.96)
+            if codec != cpu_codec and (attempt >= 2 or tighter < 50):
                 # graphics chips have a bitrate floor they won't go under: let the CPU finish it
                 codec, v_kbps = cpu_codec, int(budget * 0.97)
-            else:
-                v_kbps = int(v_kbps * target / size * 0.96)
-            if v_kbps < 80:
+            elif tighter < 50:
                 break
-            encode(codec, v_kbps, span=(0.92, 1.0))
+            else:
+                v_kbps = tighter
+            encode_safely(codec, v_kbps, span=(0.92, 1.0))
         return out
 
     # -- audio
@@ -1534,7 +1585,7 @@ def settings_file():
 
 
 DEFAULT_SETTINGS = {
-    "target_mb": "", "level": "Balanced", "codec": "libx264", "max_res": "auto",
+    "target_mb": "", "level": "Balanced", "codec": "auto", "codec_rev": 1, "max_res": "auto",
     "speed": "instant", "img_format": "auto", "fps_cap": False, "out_dir": None, "receive_dir": None, "auto_add": False,
     "target_unit": "MB", "prefs": dict(PREF_DEFAULTS),
 }
@@ -1575,12 +1626,15 @@ def load_settings():
         s.update({k: v for k, v in saved.items() if k in DEFAULT_SETTINGS})
         if "speed" not in saved:  # settings from before Speed existed: move to the new defaults
             s["max_res"] = "auto"
+        if saved.get("codec_rev", 0) < 1 and s["codec"] == "libx264":
+            s["codec"] = "auto"  # H.264 was only the old default: let Auto pick from now on
     except (OSError, ValueError, AttributeError):
         pass
     if s["level"] not in LEVELS:
         s["level"] = "Balanced"
     if s["codec"] not in CODECS.values():
-        s["codec"] = "libx264"
+        s["codec"] = "auto"
+    s["codec_rev"] = 1
     if s["max_res"] not in RESOLUTIONS.values():
         s["max_res"] = "auto"
     if s["speed"] not in SPEEDS:
@@ -1842,7 +1896,7 @@ class Api:
                     else "Everything here is already pressed. Add more files."}
         options = Options(
             level=opts.get("level") if opts.get("level") in LEVELS else "Balanced",
-            codec=opts.get("codec") if opts.get("codec") in CODECS.values() else "libx264",
+            codec=opts.get("codec") if opts.get("codec") in CODECS.values() else "auto",
             max_res=opts.get("max_res") if opts.get("max_res") in RESOLUTIONS.values() else "auto",
             fps_cap=30 if opts.get("fps_cap") else None,
             target_mb=target, out_dir=out_dir,

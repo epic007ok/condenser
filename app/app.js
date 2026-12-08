@@ -14,7 +14,7 @@ const S = {
 let api = null;
 
 const SPEED_HINT = {
-  instant: "One fast pass{gpu}. Seconds, not minutes.",
+  instant: "One fast pass{gpu}. Small targets get two careful passes on the CPU instead, so they still look good.",
   best: "Two slow passes on the CPU. Sharpest result, takes longer.",
 };
 const KIND_ICON = { Video: "i-video", Audio: "i-audio", Image: "i-image", File: "i-file" };
@@ -800,7 +800,7 @@ function wirePanel() {
 const TOUR = [
   { t: "Welcome to Condenser", x: "It shrinks videos, photos and music so they fit anywhere you need to send them. This tour takes about 30 seconds." },
   { sel: [".grp.target"], t: "Pick a size limit", x: "Type a size, or tap a common one like 25. Switch between KB, MB and GB with the unit button. Off just makes files smaller." },
-  { sel: ["#level", "#speed"], t: "Pressure and speed", x: "Pressure trades size for quality. Instant uses your graphics chip and finishes in seconds; Best quality takes longer." },
+  { sel: ["#level", "#speed"], t: "Pressure and speed", x: "Pressure trades size for quality. Instant uses your graphics chip and finishes in seconds; small targets get two careful passes so they stay sharp. Best quality takes longer." },
   { sel: [".col.waiting"], t: "Load the belt", x: "Drop files anywhere on the window, or use Add files. Videos, photos, audio and anything else, up to 5,000 MB each." },
   { sel: ["#go"], t: "Press", x: "Finished files land in Done, saved next to the originals with a name ending. Your originals are never touched." },
   { sel: ["#share"], t: "Share by code", x: "Get a 6-digit code. Phones scan the QR code; another computer types the code in Share › Receive." },
@@ -891,9 +891,9 @@ const TIPS = {
   '#level [data-v="Light"]': "Best quality, smaller savings",
   '#level [data-v="Balanced"]': "Good quality, big savings",
   '#level [data-v="Maximum"]': "Smallest files, some visible quality loss",
-  '#speed [data-v="instant"]': "One fast pass on your graphics chip. Seconds, not minutes.",
+  '#speed [data-v="instant"]': "One fast pass on your graphics chip. When the target is small, the CPU takes two careful passes so it still looks good.",
   '#speed [data-v="best"]': "Two careful passes on the processor. A bit sharper, much slower.",
-  "#codec": "H.264 plays on everything. H.265 is smaller, but some older devices can't play it.",
+  "#codec": "Auto uses H.264, which plays on everything, and switches to H.265 when the target is tight: it looks far better at small sizes. A few older Windows PCs need a free add-on for H.265.",
   "#res": "Auto lowers the resolution only when that's needed to hit the target.",
   "#imgfmt": "Auto keeps photos as JPEG and screenshots as PNG. WebP and AVIF are smaller, but not every app opens them.",
   ".switch:has(#fps)": "60 fps video takes a lot of space. Capping at 30 saves plenty and still looks smooth.",
@@ -1160,7 +1160,7 @@ async function init() {
   $("target").value = s.target_mb || "";
   setLevel(s.level || "Balanced");
   setSpeed(s.speed || "instant");
-  $("codec").value = s.codec || "libx264";
+  $("codec").value = s.codec || "auto";
   $("res").value = s.max_res === "auto" ? "auto" : s.max_res ? String(s.max_res) : "";
   $("imgfmt").value = s.img_format || "auto";
   $("fps").checked = !!s.fps_cap;
