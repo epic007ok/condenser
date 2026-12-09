@@ -45,7 +45,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-mac.txt
           pip install "pillow-heif>=0.20" || echo "pillow-heif unavailable: HEIC photos will be skipped"
-          pip install pikepdf || echo "pikepdf unavailable: PDFs will be zipped instead"
+          pip install --only-binary=:all: pikepdf || echo "pikepdf unavailable: PDFs will be zipped instead"
 
       - name: Press a real video, song and photo
         run: python ci/engine_smoke.py
@@ -116,7 +116,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-windows.txt
           pip install "pillow-heif>=0.20" || echo "pillow-heif unavailable: HEIC photos will be skipped"
-          pip install pikepdf || echo "pikepdf unavailable: PDFs will be zipped instead"
+          pip install --only-binary=:all: pikepdf || echo "pikepdf unavailable: PDFs will be zipped instead"
 
       - name: Press a real video, song and photo
         run: python ci/engine_smoke.py
