@@ -1052,3 +1052,8 @@ html:is([data-theme="daylight"], [data-theme="sakura"], [data-theme="arctic"]) .
 .target-box.small input { font-size: 18px; }
 .gif-result { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 @media (max-width: 900px) { .gif-body { grid-template-columns: 1fr; } }
+
+/* drag pressed files out of the window */
+.done .item[draggable="true"], .slab[draggable="true"], .gif-out { cursor: grab; }
+.done .item[draggable="true"]:active, .slab[draggable="true"]:active, .gif-out:active { cursor: grabbing; }
+body.dragging-out .done .item[draggable="true"][aria-selected="true"] { opacity: .6; }

@@ -240,6 +240,8 @@ function fillItem(li, j, where) {
     btn.onclick = (e) => { e.stopPropagation(); removeJobs([j.id]); };
     btn.disabled = false;
     cp.hidden = true;
+    li.draggable = false;
+    delete li.dataset.tip;
   } else {
     const [line, bad] = doneLine(j);
     sub.textContent = line;
@@ -261,6 +263,9 @@ function fillItem(li, j, where) {
     cp.title = "Copy the file, then paste it into a chat or email";
     cp.setAttribute("aria-label", "Copy " + j.name);
     cp.onclick = (e) => { e.stopPropagation(); copyJobs([j.id]); };
+    li.draggable = j.state === "done";
+    if (li.draggable) li.dataset.tip = "Drag it into Discord, an email or a folder. Double-click to open its folder.";
+    else delete li.dataset.tip;
   }
   const tu = picFor(j.id);
   th.style.backgroundImage = tu ? `url("${tu}")` : "";
@@ -352,6 +357,26 @@ async function copyJobs(ids) {
   toast(`${r.count > 1 ? r.count + " files" : "File"} copied. Paste with ${MOD()}+V into Discord, WhatsApp, an email or a folder.`);
 }
 
+/* drag pressed files out of the window as real files. The page's own drag is cancelled and
+   Python starts the operating system's file drag while the mouse button is still down. */
+function dragOut(call) {
+  S.dragOut = true;
+  document.body.classList.add("dragging-out");
+  hideTip();
+  const done = () => { S.dragOut = false; document.body.classList.remove("dragging-out"); };
+  const idle = (e) => { if (!e.buttons) { window.removeEventListener("pointermove", idle); setTimeout(done, 200); } };
+  window.addEventListener("pointermove", idle);   // a Mac drag runs on after the call returns
+  call().then((r) => {
+    if (r && r.released) { done(); return; }   // let go before the drag started: nothing to do
+    if (r && r.error) { toast(`Couldn't drag it out (${r.error}). Use Copy instead.`, true, 6000); done(); }
+    else if (!document.body.classList.contains("mac")) done();
+  }, done);
+}
+function doneIds(id) {
+  const sel = [...S.sel].filter((x) => S.jobs.find((j) => j.id === x && j.state === "done"));
+  return S.sel.has(id) && sel.length ? sel : [id];
+}
+
 async function pasteIn() {
   const r = await api.paste();
   if (r.error) { toast(r.error, true); return; }
@@ -422,6 +447,8 @@ function renderStage() {
   const gauge = (g) => { $("gaugeNeedle").style.transform = `rotate(${-125 + 250 * g}deg)`; };
   if (!j) {
     gauge(0);
+    slab.draggable = false;
+    delete slab.dataset.tip;
     slab.style.opacity = "0";
     tag.hidden = true;
     place(0, false);
@@ -476,6 +503,10 @@ function renderStage() {
   gauge(j.state === "working" ? 0.32 + 0.6 * (p ? p.frac : 0) : j.state === "queued" ? 0.05 : 0);
   const img = picFor(j.id);
   slab.classList.toggle("has-img", !!img);
+  slab.draggable = j.state === "done";
+  slab.dataset.id = j.id;
+  if (slab.draggable) slab.dataset.tip = "Drag the pressed file into Discord, an email or a folder";
+  else delete slab.dataset.tip;
   if (img) slab.style.setProperty("--img", `url("${img}")`); else slab.style.removeProperty("--img");
   const thin = slabH < 46;
   slab.classList.toggle("thin", thin);
@@ -1373,7 +1404,7 @@ async function showGif(e) {
   if (url) { $("gifImg").src = url; $("gifImg").hidden = false; $("gifStill").hidden = true; }
   $("gifBadge").textContent = `${fmt(e.size)} · ${e.format === "sticker" ? "512 × 512" : e.width + " px wide"} · ${e.fps} fps`;
   $("gifBadge").hidden = false;
-  $("gifResult").textContent = `Saved as ${e.name}` + (url ? "" : ". It's big, so it isn't shown here.");
+  $("gifResult").textContent = `Saved as ${e.name}` + (url ? " · drag the picture into a chat" : ". It's big, so it isn't shown here.");
   $("gifCopy").hidden = $("gifReveal").hidden = false;
   $("gifGo").querySelector("span").textContent = "Make again";
   paintGif();
@@ -1408,6 +1439,8 @@ function wireGif() {
     r.error ? toast(r.error, true) : toast(`Copied. Paste with ${MOD()}+V into a chat.`);
   };
   $("gifReveal").onclick = () => api.clip_reveal();
+  $("gifImg").draggable = true;
+  $("gifImg").addEventListener("dragstart", (e) => { e.preventDefault(); dragOut(() => api.drag_clip()); });
   $("gifClose").onclick = closeGif;
   $("gifVeil").addEventListener("mousedown", (e) => { if (e.target === $("gifVeil")) closeGif(); });
   $("gifBox").addEventListener("keydown", (e) => {
@@ -1724,6 +1757,10 @@ function wire() {
   $("go").onclick = press;
   $("share").onclick = openDrawer;
   $("emptyPaste").onclick = pasteIn;
+  $("slab").addEventListener("dragstart", (e) => {
+    e.preventDefault();
+    if ($("slab").draggable) dragOut(() => api.drag_out([$("slab").dataset.id]));
+  });
   $("copyBtn").onclick = () => copyJobs([$("copyBtn").dataset.id]);
   $("revealBtn").onclick = () => api.reveal($("revealBtn").dataset.id);
   $("cpSavedReset").onclick = async () => {
@@ -1751,6 +1788,11 @@ function wire() {
       renderStage();
     });
     ul.addEventListener("dblclick", (e) => { const li = e.target.closest(".item"); if (li) api.reveal(li.dataset.id); });
+    ul.addEventListener("dragstart", (e) => {
+      const li = e.target.closest(".item");
+      e.preventDefault();
+      if (li && li.draggable) dragOut(() => api.drag_out(doneIds(li.dataset.id)));
+    });
     ul.addEventListener("keydown", (e) => {
       const li = e.target.closest(".item");
       if (!li) return;
@@ -1811,7 +1853,7 @@ function wire() {
     $("machine").classList.toggle("hot", load);
     document.querySelector(".col.waiting").classList.toggle("hot", load);
   };
-  window.addEventListener("dragenter", (e) => { if (!hasFiles(e)) return; e.preventDefault(); depth++; veil(true); });
+  window.addEventListener("dragenter", (e) => { if (!hasFiles(e) || S.dragOut) return; e.preventDefault(); depth++; veil(true); });
   window.addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); });
   window.addEventListener("dragleave", () => { depth = Math.max(0, depth - 1); if (!depth) veil(false); });
   window.addEventListener("drop", (e) => { e.preventDefault(); depth = 0; veil(false); });

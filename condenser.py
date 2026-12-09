@@ -2049,6 +2049,110 @@ def copy_files(paths):
     return ok
 
 
+_MAC_DRAG_SOURCE = None
+
+
+def start_file_drag(window, paths):
+    """Start a real operating-system drag of these files, the same kind Explorer or Finder
+    starts, so they can be dropped into Discord, an email or a folder. Call it while the
+    mouse button is held down. Returns {"ok": ...} or {"error": ...}."""
+    paths = [os.path.abspath(p) for p in paths if p and os.path.isfile(p)]
+    native = getattr(window, "native", None)
+    if not paths or native is None:
+        return {"error": "Nothing to drag."}
+    try:
+        if os.name == "nt":
+            return _drag_windows(native, paths)
+        if IS_MAC:
+            return _drag_mac(native, paths)
+    except Exception as e:  # noqa: BLE001 - the page falls back to Copy
+        return {"error": repr(e)}
+    return {"error": "Dragging files out isn't supported here."}
+
+
+def _mouse_held():
+    """Is the main mouse button down right now? A drag started after it's let go would
+    drop the files wherever the pointer goes next."""
+    if os.name == "nt":
+        import ctypes
+        u = ctypes.windll.user32
+        vk = 0x02 if u.GetSystemMetrics(23) else 0x01   # SM_SWAPBUTTON: left-handed mouse
+        return bool(u.GetAsyncKeyState(vk) & 0x8000)
+    if IS_MAC:
+        from AppKit import NSEvent
+        return bool(NSEvent.pressedMouseButtons() & 1)
+    return False
+
+
+def _drag_windows(form, paths):
+    from System import Action, Array, String
+    from System.Windows.Forms import DataFormats, DataObject, DragDropEffects
+    out = {}
+
+    def go():   # on the window's own thread; returns when the files are dropped (or the drag is cancelled)
+        if not _mouse_held():
+            out["released"] = True
+            return
+        try:
+            data = DataObject(DataFormats.FileDrop, Array[String](paths))
+            effect = form.DoDragDrop(data, DragDropEffects.Copy)
+            out["ok"] = True
+            out["dropped"] = str(effect) != "None"
+        except Exception as e:  # noqa: BLE001
+            out["error"] = repr(e)
+
+    form.Invoke(Action(go))
+    return out
+
+
+def _drag_mac(nswindow, paths):
+    global _MAC_DRAG_SOURCE
+    import objc
+    from AppKit import NSApp, NSDraggingItem, NSEvent, NSObject, NSWorkspace
+    from Foundation import NSURL, NSProcessInfo
+    from PyObjCTools import AppHelper
+
+    if _MAC_DRAG_SOURCE is None:
+        class CondenserDragSource(NSObject, protocols=[objc.protocolNamed("NSDraggingSource")]):
+            def draggingSession_sourceOperationMaskForDraggingContext_(self, session, context):
+                return 1   # NSDragOperationCopy
+
+        _MAC_DRAG_SOURCE = CondenserDragSource.alloc().init()
+
+    out, ready = {}, threading.Event()
+
+    def go():
+        try:
+            if not _mouse_held():
+                out["released"] = True
+                return
+            view = nswindow.contentView()
+            at = nswindow.mouseLocationOutsideOfEventStream()
+            ev = NSApp.currentEvent()
+            if ev is None or ev.type() not in (1, 6):   # not a left mouse down / drag: make one
+                ev = NSEvent.mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure_(
+                    6, at, 0, NSProcessInfo.processInfo().systemUptime(), nswindow.windowNumber(), None, 0, 1, 1.0)
+            loc = view.convertPoint_fromView_(at, None)
+            items = []
+            for i, p in enumerate(paths):
+                icon = NSWorkspace.sharedWorkspace().iconForFile_(p)
+                icon.setSize_((64, 64))
+                item = NSDraggingItem.alloc().initWithPasteboardWriter_(NSURL.fileURLWithPath_(p))
+                k = min(i, 6)
+                item.setDraggingFrame_contents_(((loc.x - 32 + 6 * k, loc.y - 32 - 6 * k), (64, 64)), icon)
+                items.append(item)
+            view.beginDraggingSessionWithItems_event_source_(items, ev, _MAC_DRAG_SOURCE)
+            out["ok"] = True
+        except Exception as e:  # noqa: BLE001
+            out["error"] = repr(e)
+        finally:
+            ready.set()
+
+    AppHelper.callAfter(go)
+    ready.wait(5)
+    return out or {"error": "The window didn't answer."}
+
+
 def pasted_dir():
     """Where pictures pasted into the app are kept while they wait to be pressed."""
     return os.path.join(os.path.dirname(settings_file()), "Pasted")
@@ -2859,13 +2963,29 @@ class Api:
 
     def copy_files(self, ids):
         """Put the pressed files of these belt items on the clipboard."""
-        paths = [j.out_path for i in ids or [] if (j := self._jobs.get(i))
-                 and j.state == "done" and j.out_path and os.path.isfile(j.out_path)]
+        paths = self._outputs(ids)
         if not paths:
             return {"error": "Nothing pressed to copy yet."}
         if not copy_files(paths):
             return {"error": "Couldn't reach the clipboard. Try again."}
         return {"ok": True, "count": len(paths)}
+
+    def _outputs(self, ids):
+        return [j.out_path for i in ids or [] if (j := self._jobs.get(i))
+                and j.state == "done" and j.out_path and os.path.isfile(j.out_path)]
+
+    def drag_out(self, ids):
+        """Drag the pressed files of these belt items out of the window (mouse is held down)."""
+        paths = self._outputs(ids)
+        if not paths:
+            return {"error": "Nothing pressed to drag yet."}
+        return start_file_drag(self._window, paths)
+
+    def drag_clip(self):
+        """Drag the GIF or sticker just made out of the window."""
+        if not self._clip_out or not os.path.isfile(self._clip_out):
+            return {"error": "Make one first."}
+        return start_file_drag(self._window, [self._clip_out])
 
     def paste(self):
         """Put what's on the clipboard on the belt: copied files, or a copied picture
@@ -3318,6 +3438,11 @@ class Api:
     def _on_drop(self, e):
         files = ((e or {}).get("dataTransfer") or {}).get("files") or []
         paths = [f.get("pywebviewFullPath") for f in files if isinstance(f, dict) and f.get("pywebviewFullPath")]
+        # a pressed file or GIF dragged out and let go over this window again: not new work
+        made = {os.path.normcase(j.out_path) for j in self._jobs.values() if j.out_path}
+        if self._clip_out:
+            made.add(os.path.normcase(self._clip_out))
+        paths = [p for p in paths if os.path.normcase(os.path.abspath(p)) not in made]
         if paths:
             self._emit("dropped", paths=paths)
 
