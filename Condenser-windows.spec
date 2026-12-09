@@ -23,7 +23,7 @@ if os.path.exists(os.path.join(HERE, "build_info.json")):
     datas.append((os.path.join(HERE, "build_info.json"), "."))
 binaries = [(ff, ".")]
 hiddenimports = ["qrcode", "clr_loader", "pythonnet", "certifi"]
-for pkg in ("webview", "clr_loader", "pillow_heif", "certifi"):
+for pkg in ("webview", "clr_loader", "pillow_heif", "pikepdf", "certifi"):
     try:
         __import__(pkg)
     except ImportError:

@@ -106,6 +106,53 @@ check("moving preview", bool(m), m and f"{m[1]}, {len(m[0])} bytes")
 gif = make("spin.gif", ["-f", "lavfi", "-i", "testsrc2=s=200x150:r=10:d=2"])
 check("GIF preview", bool(e.motion(gif, "Image")))
 
+# the GIF and sticker maker: part of a video, squeezed under a limit
+for fmt, limit in (("gif", 400 * 1024), ("sticker", 500 * 1024)):
+    if fmt == "sticker" and not e.has_encoder("libwebp_anim"):
+        print("INFO no libwebp_anim in this ffmpeg: stickers are unavailable, GIFs still work")
+        continue
+    dst = os.path.join(out, "clip." + ("webp" if fmt == "sticker" else "gif"))
+    try:
+        p, w, f = e.make_clip(clip, 1.0, 3.0, fmt, 480, 15, limit, dst, lambda *a: None)
+        check(f"{fmt} maker", os.path.getsize(p) <= limit, f"{c.fmt_size(os.path.getsize(p))}, {w} px, {f} fps")
+    except Exception as x:
+        check(f"{fmt} maker", False, repr(x))
+
+# PDFs: pictures inside get re-saved smaller, pages stay
+if c.HAS_PDF:
+    from PIL import Image
+    big = Image.open(photo).convert("RGB")
+    pdf = os.path.join(d, "scan.pdf")
+    big.save(pdf, save_all=True, append_images=[big.rotate(90, expand=True)], quality=95)
+    job = c.Job(path=pdf, kind=c.kind_of(pdf), size=os.path.getsize(pdf))
+    try:
+        r = e.condense(job, O(), lambda *a: None)
+        with c.pikepdf.open(r) as chk:
+            pages = len(chk.pages)
+        check("PDF", job.kind == "PDF" and os.path.getsize(r) < job.size and pages == 2,
+              f"{c.fmt_size(job.size)} -> {c.fmt_size(os.path.getsize(r))}, {pages} pages")
+    except Exception as x:
+        check("PDF", False, repr(x))
+else:
+    print("INFO pikepdf not installed: PDFs get zipped instead")
+
+# iPhone photos (HEIC) come out as JPEG
+try:
+    import pillow_heif
+    from PIL import Image, ImageFilter
+    import random
+    rnd = random.Random(1)
+    noisy = Image.frombytes("RGB", (1200, 900), bytes(rnd.getrandbits(8) for _ in range(1200 * 900 * 3))).filter(ImageFilter.GaussianBlur(2))
+    heic = os.path.join(d, "IMG_0001.HEIC")
+    pillow_heif.from_pillow(noisy).save(heic, quality=90)
+    job = c.Job(path=heic, kind=c.kind_of(heic), size=os.path.getsize(heic))
+    r = e.condense(job, O(), lambda *a: None)
+    check("HEIC photo", r.endswith(".jpg") and bool(e.thumbnail(heic, "Image")), os.path.basename(r))
+except ImportError:
+    print("INFO pillow-heif not installed: HEIC photos go through ffmpeg")
+except Exception as x:
+    check("HEIC photo", False, repr(x))
+
 # Mac: the Finder Quick Action is a valid workflow that runs
 if sys.platform == "darwin":
     services = tempfile.mkdtemp()

@@ -28,6 +28,11 @@ Condenser checks this repo when it opens. When a newer build is out, an **Update
 - **Right-click > Compress with Condenser**: in File Explorer (on Windows 11 it's under Show more options) and in Finder's Quick Actions. Switch it off in Settings.
 - **Moving previews**: videos and GIFs play on the belt and the press. Switch it off in Settings.
 - **Ten themes** in Settings, from Foundry to Synthwave, Blueprint and Sakura.
+- **Copy the result**: click Copy file under the press (or the copy button on a Done row, or Ctrl+C), then paste it straight into Discord, WhatsApp, an email or a folder.
+- **Paste to compress**: press Ctrl+V (⌘V on a Mac) with a screenshot or copied files on the clipboard. A pasted picture's pressed copy goes to your Downloads folder.
+- **GIF and sticker maker**: click a video, then Make GIF. Pick a few seconds, a size and how smooth it should be, and it fits it under your limit. Sticker makes a 512 × 512 animated WebP under 500 KB for WhatsApp.
+- **PDFs and iPhone photos**: PDFs shrink by re-saving the pictures inside them, and HEIC photos come out as JPEGs that open anywhere.
+- **Space saved**: a running total at the bottom of the window. Reset it in Settings > Files.
 
 ## Sharing by code
 

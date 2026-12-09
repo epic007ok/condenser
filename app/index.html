@@ -30,6 +30,9 @@
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
   <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></symbol>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
+  <symbol id="i-gif" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7.5 5v14M16.5 5v14M3 9.5h4.5M16.5 9.5H21M3 14.5h4.5M16.5 14.5H21"/></symbol>
+  <symbol id="i-pdf" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M8.5 12.5h7M8.5 16h5"/></symbol>
+  <symbol id="i-paste" viewBox="0 0 24 24"><path d="M9 4H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2"/><rect x="9" y="2.5" width="6" height="3.5" rx="1"/></symbol>
 </svg>
 
 <div class="app">
@@ -132,14 +135,18 @@
       <ul class="items" id="waitList"></ul>
       <div class="empty" id="waitEmpty">
         <strong>Drop files on the belt</strong>
-        <span>Videos, photos, audio or anything else, up to <span class="nowrap"><span id="maxmb">5,000</span> MB</span> each</span>
-        <button class="btn" id="emptyAdd"><svg class="i"><use href="#i-plus"/></svg>Add files</button>
+        <span>Videos, photos, PDFs, audio or anything else, up to <span class="nowrap"><span id="maxmb">5,000</span> MB</span> each</span>
+        <div class="empty-btns">
+          <button class="btn" id="emptyAdd"><svg class="i"><use href="#i-plus"/></svg>Add files</button>
+          <button class="btn" id="emptyPaste"><svg class="i"><use href="#i-paste"/></svg>Paste <kbd class="kbd" data-mod>Ctrl</kbd><kbd class="kbd">V</kbd></button>
+        </div>
       </div>
     </section>
 
     <section class="col presscol" aria-label="Press">
       <div class="machine" id="machine">
-        <div class="crosshead steel"></div>
+        <div class="crosshead steel"><i class="bolt l"></i><i class="bolt r"></i></div>
+        <div class="gauge" aria-hidden="true"><i id="gaugeNeedle"></i></div>
         <div class="post l steel-v"></div>
         <div class="post r steel-v"></div>
         <div class="chamber" id="chamber">
@@ -150,11 +157,14 @@
           <div class="plate top steel" id="plateTop"></div>
           <div class="plate bottom steel"></div>
         </div>
-        <div class="base steel"></div>
+        <div class="base steel"><i class="bolt l"></i><i class="bolt r"></i></div>
       </div>
       <div class="tools" id="tools" hidden>
         <button class="tool" id="trimBtn"><svg class="i"><use href="#i-cut"/></svg><span>Trim</span><em id="trimTag" hidden></em></button>
         <button class="tool" id="previewBtn"><svg class="i"><use href="#i-eye"/></svg><span>Preview 5 s</span></button>
+        <button class="tool" id="gifBtn"><svg class="i"><use href="#i-gif"/></svg><span>Make GIF</span></button>
+        <button class="tool" id="copyBtn"><svg class="i"><use href="#i-copy"/></svg><span>Copy file</span></button>
+        <button class="tool" id="revealBtn"><svg class="i"><use href="#i-open"/></svg><span>Show in folder</span></button>
       </div>
       <div class="readrow" aria-live="polite">
         <div class="readmeta"><b id="capName"></b><span id="capSub"></span></div>
@@ -175,6 +185,11 @@
   <footer class="foot">
     <div class="summary" id="summary">No files loaded</div>
     <button class="update-pill" id="updateBtn" hidden><span class="dot"></span><span id="updateText">Update available</span></button>
+    <div class="saved" id="saved" hidden>
+      <span class="saved-dial" aria-hidden="true"><i id="savedNeedle"></i></span>
+      <span class="saved-num" id="savedNum">0 MB</span>
+      <span class="saved-txt" id="savedTxt">saved so far</span>
+    </div>
     <span class="safe"><svg class="i"><use href="#i-shield"/></svg>Originals are never touched</span>
     <button class="btn" id="add" title="Add files (Ctrl+O)" aria-label="Add files"><svg class="i"><use href="#i-plus"/></svg><span class="lbl">Add files</span></button>
     <button class="btn" id="addFolder" title="Add folder" aria-label="Add folder"><svg class="i"><use href="#i-folder"/></svg><span class="lbl">Add folder</span></button>
@@ -245,6 +260,8 @@
         <div class="ctl"><div class="ctl-txt"><b>Double-check Clear</b><span>Clear asks "Sure?" first</span></div><button class="rocker" data-pref="confirm_clear" role="switch"><span>O</span><span>I</span></button></div>
         <div class="ctl"><div class="ctl-txt"><b>Right-click menu</b><span id="cmText">"Compress with Condenser" in File Explorer</span></div><button class="rocker" data-pref="context_menu" role="switch"><span>O</span><span>I</span></button></div>
         <p class="hint" id="cmMsg" aria-live="polite"></p>
+        <div class="readout-plate"><span>Space saved</span><b id="cpSaved">0 MB</b></div>
+        <button class="pushbtn" id="cpSavedReset">Reset the counter</button>
       </section>
 
       <section class="bay" aria-labelledby="bUpd">
@@ -330,6 +347,80 @@
       <span class="grow"></span>
       <button class="btn" id="pvAgain" hidden>Preview again</button>
       <button class="btn yellow" id="pvPress" hidden><svg class="i"><use href="#i-press"/></svg>Press it</button>
+    </footer>
+  </div>
+</div>
+
+<!-- GIF and sticker maker -->
+<div class="mveil" id="gifVeil" hidden>
+  <div class="modal wide" id="gifBox" role="dialog" aria-modal="true" aria-labelledby="gifTitle" tabindex="-1">
+    <div class="cp-hazard" aria-hidden="true"></div>
+    <header class="modal-head">
+      <h2 id="gifTitle">GIF MAKER</h2><span class="modal-sub" id="gifName"></span>
+      <button class="iconbtn" id="gifClose" aria-label="Close the GIF maker"><svg class="i"><use href="#i-x"/></svg></button>
+    </header>
+    <div class="gif-body">
+      <div class="gif-stage" id="gifStage">
+        <img id="gifStill" class="gif-still" alt="">
+        <img id="gifImg" class="gif-out" alt="The finished GIF" hidden>
+        <div class="pv-wait gif-wait" id="gifWait" hidden>
+          <div class="pv-press" aria-hidden="true"><i class="pp-top"></i><i class="pp-slab"></i><i class="pp-base"></i></div>
+          <b id="gifMsg">Making your GIF…</b>
+          <span id="gifSub"></span>
+          <div class="pv-bar"><i id="gifBar"></i></div>
+          <button class="btn small" id="gifStop">Stop</button>
+        </div>
+        <span class="gif-badge" id="gifBadge" hidden></span>
+      </div>
+      <div class="gif-side">
+        <div class="gif-field">
+          <span class="label" id="gifFmtLabel">Make a</span>
+          <div class="seg two" role="radiogroup" aria-labelledby="gifFmtLabel" id="gifFmt">
+            <button role="radio" data-v="gif">GIF</button>
+            <button role="radio" data-v="sticker">Sticker</button>
+          </div>
+          <small id="gifFmtHint"></small>
+        </div>
+        <div class="gif-field">
+          <span class="label">Part of the video</span>
+          <div class="gif-range">
+            <label class="tfield">From<input id="gifStart" spellcheck="false" autocomplete="off"></label>
+            <span class="gif-len" id="gifLen"></span>
+            <label class="tfield r">To<input id="gifEnd" spellcheck="false" autocomplete="off"></label>
+          </div>
+          <small id="gifRangeHint"></small>
+        </div>
+        <div class="gif-field" id="gifSizeField">
+          <span class="label" id="gifSizeLabel">Size</span>
+          <div class="seg three" role="radiogroup" aria-labelledby="gifSizeLabel" id="gifWidth">
+            <button role="radio" data-v="320">Small</button>
+            <button role="radio" data-v="480">Medium</button>
+            <button role="radio" data-v="640">Large</button>
+          </div>
+        </div>
+        <div class="gif-field">
+          <span class="label" id="gifFpsLabel">Smoothness</span>
+          <div class="seg three" role="radiogroup" aria-labelledby="gifFpsLabel" id="gifFps">
+            <button role="radio" data-v="10">Choppy</button>
+            <button role="radio" data-v="15">Smooth</button>
+            <button role="radio" data-v="24">Silky</button>
+          </div>
+        </div>
+        <div class="gif-field">
+          <label class="label" for="gifLimit">Keep it under</label>
+          <div class="gif-limit">
+            <div class="target-box small"><input id="gifLimit" inputmode="decimal" autocomplete="off" spellcheck="false" aria-label="Size limit"><select id="gifUnit" class="unit" aria-label="Size limit unit"><option>KB</option><option selected>MB</option></select></div>
+            <small id="gifLimitHint"></small>
+          </div>
+        </div>
+      </div>
+    </div>
+    <footer class="modal-foot">
+      <span class="gif-result" id="gifResult"></span>
+      <span class="grow"></span>
+      <button class="btn" id="gifReveal" hidden><svg class="i"><use href="#i-open"/></svg>Show in folder</button>
+      <button class="btn" id="gifCopy" hidden><svg class="i"><use href="#i-copy"/></svg>Copy</button>
+      <button class="btn yellow" id="gifGo"><svg class="i"><use href="#i-gif"/></svg><span>Make it</span></button>
     </footer>
   </div>
 </div>

@@ -4,6 +4,7 @@ Condenser - a lightweight file shrinker.
   Videos  -> re-encoded to MP4 (H.264 or H.265) with ffmpeg
   Audio   -> re-encoded to AAC (.m4a)
   Images  -> re-saved as JPEG (or WebP when the image has transparency)
+  PDFs    -> pictures inside re-saved smaller (pikepdf), streams recompressed
   Anything else -> zipped at maximum compression
 
 Originals are never touched. If a result is not smaller than the original,
@@ -51,6 +52,12 @@ try:  # optional: iPhone HEIC/HEIF photos (pip install pillow-heif)
     register_heif_opener()
 except Exception:
     pass
+
+try:  # optional: shrinking PDFs (pip install pikepdf)
+    import pikepdf
+    HAS_PDF = True
+except Exception:
+    HAS_PDF = False
 
 try:  # optional: QR code in the Share window (pip install qrcode)
     import qrcode
@@ -169,6 +176,8 @@ def kind_of(path):
         return "Audio"
     if ext in IMAGE_EXTS:
         return "Image"
+    if ext == ".pdf":
+        return "PDF"
     return "File"
 
 
@@ -245,6 +254,7 @@ class Job:
     new_size: int = 0
     message: str = ""
     trim: tuple | None = None   # (start, end) in seconds: press only that part of a video or song
+    dest: str | None = None     # where the result goes when Save to is "next to originals" (pasted pictures)
 
 
 class Cancelled(Exception):
@@ -444,7 +454,7 @@ class Engine:
 
     def out_path(self, job, opts, ext, suffix=None, keep_ext=False):
         suffix = self.suffix if suffix is None else suffix
-        folder = opts.out_dir or os.path.dirname(job.path)
+        folder = opts.out_dir or job.dest or os.path.dirname(job.path)
         name = os.path.basename(job.path)
         base = name if keep_ext else os.path.splitext(name)[0] + suffix
         path = os.path.join(folder, base + ext)
@@ -459,7 +469,7 @@ class Engine:
 
     def condense(self, job, opts, report):
         self.current_out = None
-        if job.kind != "File" and not self.ffmpeg \
+        if job.kind not in ("File", "PDF") and not self.ffmpeg \
                 and not (job.kind == "Image" and HAS_PIL):
             raise RuntimeError("ffmpeg is not installed")
         if job.kind == "Video":
@@ -468,6 +478,8 @@ class Engine:
             return self._audio(job, opts, report)
         if job.kind == "Image":
             return self._image(job, opts, report)
+        if job.kind == "PDF":
+            return self._pdf(job, opts, report)
         return self._zip(job, opts, report)
 
     # -- video
@@ -993,6 +1005,160 @@ class Engine:
         except (OSError, subprocess.TimeoutExpired):
             return None
         return r.stdout if r.returncode == 0 and r.stdout else None
+
+    # -- GIFs and stickers
+
+    STICKER_EDGE = 512   # WhatsApp wants animated stickers exactly 512 x 512
+
+    def make_clip(self, src, start, length, fmt, width, fps, target, out, report):
+        """A looping GIF (fmt "gif") or animated WebP sticker (fmt "sticker") of `length`
+        seconds of a video from `start`. Gets smaller (frame rate, size, quality) until it
+        fits `target` bytes, if there is one. Returns (path, width, fps)."""
+        if not self.ffmpeg:
+            raise RuntimeError("ffmpeg is not installed")
+        sticker = fmt == "sticker"
+        if sticker and not self.has_encoder("libwebp_anim"):
+            raise RuntimeError("This copy of ffmpeg can't make WebP stickers. Pick GIF instead.")
+        self.current_out = out
+        colors, quality = 256, 75
+        if sticker:
+            width = self.STICKER_EDGE
+        seek = ["-ss", f"{max(0.0, start):.3f}", "-t", f"{length:.3f}", "-i", src, "-map", "0:v:0", "-an"]
+        for attempt in range(7):
+            report(0.0, attempt)
+            if sticker:
+                e = self.STICKER_EDGE
+                vf = (f"fps={fps},scale={e}:{e}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                      f"pad={e}:{e}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva420p")
+                args = [*seek, "-vf", vf, "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", str(quality),
+                        "-compression_level", "3", "-loop", "0", "-f", "webp", out]
+            else:
+                vf = (f"fps={fps},scale='min({width},iw)':-2:flags=lanczos,split[a][b];"
+                      f"[a]palettegen=max_colors={colors}:stats_mode=diff[p];"
+                      f"[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle")
+                args = [*seek, "-vf", vf, "-loop", "0", "-f", "gif", out]
+            self.run_ffmpeg(args, length, lambda f, _p: report(f, attempt))
+            size = os.path.getsize(out)
+            if not target or size <= target:
+                report(1.0, attempt)
+                return out, width, fps
+            r = target / size
+            if sticker:   # the size is fixed, so give up quality, then smoothness
+                if quality > 35:
+                    quality = max(30, quality - (25 if r < 0.6 else 15))
+                elif fps > 8:
+                    fps = max(8, int(fps * max(0.6, r)))
+                else:
+                    break
+            else:
+                if fps > 12 and r < 0.7:
+                    fps = 12
+                elif colors > 128 and r > 0.8:
+                    colors = 128
+                else:
+                    width = max(120, int(width * min(0.92, max(0.5, r ** 0.5 * 0.94))))
+                    if width == 120:
+                        break
+        os.remove(out)
+        raise RuntimeError(f"Couldn't fit this under {fmt_size(target)}. Pick a shorter part.")
+
+    # -- PDFs
+
+    PDF_PLANS = {   # JPEG quality and longest picture edge (pixels) for pictures inside a PDF
+        "Light": (85, 3000), "Balanced": (72, 2000), "Maximum": (55, 1400),
+    }
+
+    def _pdf(self, job, opts, report):
+        if not HAS_PDF:
+            raise Skip("PDF shrinking isn't available in this copy")
+        target = opts.target_mb * MB if opts.target_mb else 0
+        if target and job.size <= target:
+            raise Skip("Already under target size")
+        q, edge = self.PDF_PLANS[opts.level]
+        plans = [(q, edge)]
+        if target:  # harder steps, only used until it fits
+            plans += [p for p in ((62, 1600), (50, 1300), (40, 1050), (32, 850), (25, 650)) if p[0] < q]
+        best = None
+        for n, (q, edge) in enumerate(plans):
+            span = (n / len(plans), (n + 1) / len(plans)) if target else (0.0, 1.0)
+            data, pictures = self._pdf_pass(job.path, q, edge, report, span)
+            if best is None or len(data) < len(best):
+                best = data
+            if not target or len(best) <= target or not pictures:
+                break
+        out = self.out_path(job, opts, ".pdf")
+        with open(out, "wb") as f:
+            f.write(best)
+        report(1.0, None)
+        return out
+
+    def _pdf_pass(self, path, quality, edge, report, span):
+        """The PDF with its pictures re-saved, as bytes, plus how many pictures it has."""
+        import io
+        try:
+            pdf = pikepdf.open(path)
+        except pikepdf.PasswordError:
+            raise Skip("Password-protected PDF, left as it is") from None
+        with pdf:
+            pics = [o for o in pdf.objects
+                    if isinstance(o, pikepdf.Stream) and o.get("/Subtype") == "/Image"]
+            masks = {o.SMask.objgen for o in pics if isinstance(o.get("/SMask"), pikepdf.Stream)}
+            a, b = span
+            for i, obj in enumerate(pics):
+                if self.cancel_event.is_set():
+                    raise Cancelled()
+                report(a + (b - a) * 0.85 * i / len(pics), None)
+                if obj.objgen not in masks:
+                    self._pdf_picture(obj, quality, edge)
+            try:
+                pdf.remove_unreferenced_resources()
+            except Exception:  # noqa: BLE001 - only a clean-up
+                pass
+            report(a + (b - a) * 0.9, None)
+            buf = io.BytesIO()
+            pdf.save(buf, compress_streams=True, recompress_flate=True,
+                     object_stream_mode=pikepdf.ObjectStreamMode.generate)
+            return buf.getvalue(), len(pics)
+
+    @staticmethod
+    def _pdf_picture(obj, quality, edge):
+        """Re-save one picture inside a PDF as a smaller JPEG. Leaves anything unusual alone."""
+        import io
+        if obj.get("/ImageMask", False) or "/Mask" in obj or "/Decode" in obj:
+            return False
+        try:
+            raw = len(obj.read_raw_bytes())
+        except Exception:  # noqa: BLE001
+            return False
+        if raw < 16_000 or int(obj.get("/BitsPerComponent", 8)) == 1:
+            return False
+        filt = obj.get("/Filter")
+        filters = {str(f) for f in filt} if isinstance(filt, pikepdf.Array) else {str(filt)} if filt else set()
+        if filters & {"/JBIG2Decode", "/CCITTFaxDecode", "/JPXDecode"}:
+            return False
+        try:
+            im = pikepdf.PdfImage(obj).as_pil_image()
+        except Exception:  # noqa: BLE001 - colour spaces Pillow can't show
+            return False
+        if im.mode == "1":
+            return False
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("L" if im.mode in ("LA", "I", "I;16", "F") else "RGB")
+        w, h = im.size
+        if max(w, h) > edge:
+            k = edge / max(w, h)
+            im = im.resize((max(1, round(w * k)), max(1, round(h * k))), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=quality, optimize=True)
+        data = buf.getvalue()
+        if len(data) >= raw * 0.9:
+            return False
+        obj.write(data, filter=pikepdf.Name.DCTDecode)
+        obj.Width, obj.Height, obj.BitsPerComponent = im.width, im.height, 8
+        obj.ColorSpace = pikepdf.Name.DeviceGray if im.mode == "L" else pikepdf.Name.DeviceRGB
+        if "/DecodeParms" in obj:
+            del obj["/DecodeParms"]
+        return True
 
     # -- everything else
 
@@ -1708,6 +1874,7 @@ DEFAULT_SETTINGS = {
     "target_mb": "", "level": "Balanced", "codec": "auto", "codec_rev": 1, "max_res": "auto",
     "speed": "instant", "img_format": "auto", "fps_cap": False, "out_dir": None, "receive_dir": None, "auto_add": False,
     "target_unit": "MB", "prefs": dict(PREF_DEFAULTS),
+    "stats": {"saved": 0, "files": 0},   # all-time space saved, shown on the main screen
 }
 
 
@@ -1769,6 +1936,8 @@ def load_settings():
     if s["target_unit"] not in UNITS:
         s["target_unit"] = "MB"
     s["prefs"] = clean_prefs(s.get("prefs"))
+    st = s.get("stats") if isinstance(s.get("stats"), dict) else {}
+    s["stats"] = {k: max(0, int(st[k])) if isinstance(st.get(k), (int, float)) else 0 for k in ("saved", "files")}
     return s
 
 
@@ -1810,6 +1979,111 @@ def set_clipboard(text):
     finally:
         u.CloseClipboard()
     return True
+
+
+def copy_files(paths):
+    """Put files on the clipboard the way Explorer / Finder copy does, so pasting
+    into Discord, WhatsApp, an email or a folder attaches the files themselves."""
+    paths = [os.path.abspath(p) for p in paths if p and os.path.isfile(p)]
+    if not paths:
+        return False
+    if IS_MAC:
+        try:
+            from AppKit import NSPasteboard
+            from Foundation import NSURL
+            pb = NSPasteboard.generalPasteboard()
+            pb.clearContents()
+            return bool(pb.writeObjects_([NSURL.fileURLWithPath_(p) for p in paths]))
+        except Exception:  # noqa: BLE001 - no PyObjC: AppleScript can copy one file
+            try:
+                p = paths[0].replace("\\", "\\\\").replace('"', '\\"')
+                r = subprocess.run(["osascript", "-e", f'set the clipboard to (POSIX file "{p}")'],
+                                   capture_output=True, timeout=5)
+                return r.returncode == 0
+            except Exception:  # noqa: BLE001
+                return False
+    if os.name != "nt":
+        return False
+    import ctypes
+    import struct
+    from ctypes import wintypes
+    u, k = ctypes.windll.user32, ctypes.windll.kernel32
+    k.GlobalAlloc.restype = wintypes.HGLOBAL
+    k.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k.GlobalLock.restype = ctypes.c_void_p
+    k.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    k.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    k.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    u.OpenClipboard.argtypes = [wintypes.HWND]
+    u.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    u.SetClipboardData.restype = wintypes.HANDLE
+    u.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    u.RegisterClipboardFormatW.restype = wintypes.UINT
+
+    def put(fmt, blob):
+        h = k.GlobalAlloc(0x0042, len(blob))  # GMEM_MOVEABLE | GMEM_ZEROINIT
+        if not h:
+            return False
+        ptr = k.GlobalLock(h)
+        ctypes.memmove(ptr, blob, len(blob))
+        k.GlobalUnlock(h)
+        if not u.SetClipboardData(fmt, h):
+            k.GlobalFree(h)
+            return False
+        return True
+
+    # DROPFILES header (offset to the list, point, non-client flag, wide chars) + a double-NUL list
+    drop = struct.pack("<IiiII", 20, 0, 0, 0, 1) + ("\0".join(paths) + "\0\0").encode("utf-16-le")
+    for _ in range(20):
+        if u.OpenClipboard(None):
+            break
+        time.sleep(0.03)
+    else:
+        return False
+    try:
+        u.EmptyClipboard()
+        ok = put(15, drop)  # CF_HDROP
+        put(u.RegisterClipboardFormatW("Preferred DropEffect"), struct.pack("<I", 1))  # copy, not move
+    finally:
+        u.CloseClipboard()
+    return ok
+
+
+def pasted_dir():
+    """Where pictures pasted into the app are kept while they wait to be pressed."""
+    return os.path.join(os.path.dirname(settings_file()), "Pasted")
+
+
+def tidy_pasted(days=3):
+    folder = pasted_dir()
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    old = time.time() - days * 86400
+    for n in names:
+        p = os.path.join(folder, n)
+        try:
+            if os.path.isfile(p) and os.path.getmtime(p) < old:
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def read_clipboard():
+    """What's on the clipboard: ("files", [paths]), ("picture", PIL image) or (None, None)."""
+    try:
+        from PIL import ImageGrab
+        got = ImageGrab.grabclipboard()
+    except Exception:  # noqa: BLE001 - nothing readable there
+        got = None
+    if isinstance(got, list):
+        files = [p for p in got if isinstance(p, str) and os.path.exists(p)]
+        if files:
+            return "files", files
+    elif HAS_PIL and isinstance(got, Image.Image):
+        return "picture", got
+    return None, None
 
 
 # ------------------------------------------------------ right-click and launches --
@@ -2042,7 +2316,7 @@ def data_url(jpeg):
     return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode() if jpeg else None
 
 
-MEDIA_FILTER = "Media files (" + ";".join(f"*{e}" for e in sorted(VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS)) + ")"
+MEDIA_FILTER = "Media files (" + ";".join(f"*{e}" for e in sorted(VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS | {".pdf"})) + ")"
 
 
 class Api:
@@ -2071,8 +2345,11 @@ class Api:
         self._pv_out = None
         self._lock = threading.Lock()
         self._pv_result = None
+        self._clip = None        # the GIF maker's own engine
+        self._clip_out = None
         self._chrome = None
         threading.Thread(target=self._engine.gpu, daemon=True).start()
+        threading.Thread(target=tidy_pasted, daemon=True).start()
 
     # -- plumbing
 
@@ -2118,6 +2395,8 @@ class Api:
             "platform": "mac" if IS_MAC else ("windows" if os.name == "nt" else "linux"),
             "version": build_info()["version"],
             "share": self._share_state(),
+            "pdf": HAS_PDF,
+            "stats": dict(self._settings["stats"]),
         }
 
     def save_settings(self, values):
@@ -2306,10 +2585,7 @@ class Api:
         if isinstance(options, str):
             return {"error": options}
         if self._pv is None:
-            pv = Engine()
-            pv._gpu = self._engine.gpu()   # reuse what the main engine already found out
-            pv._encoders = self._engine._encoders
-            self._pv = pv
+            self._pv = self._side_engine()
         pv = self._pv
         pv.suffix = self._engine.suffix
         pv.cancel_event.clear()
@@ -2359,6 +2635,13 @@ class Api:
                            "sample_seconds": round(spent, 1), "src_size": job.size,
                            "src": info.get("video")}
         self._emit("preview", stage="done")
+
+    def _side_engine(self):
+        """A second engine for side jobs (preview, GIFs) so they never trip the press."""
+        e = Engine()
+        e._gpu = self._engine.gpu()   # reuse what the main engine already found out
+        e._encoders = self._engine._encoders
+        return e
 
     def preview_result(self):
         return self._pv_result
@@ -2541,6 +2824,7 @@ class Api:
                     job.state, job.message = "skipped", "Already compact, original kept"
                 else:
                     job.state, job.out_path, job.new_size = "done", out, new
+                    self._add_saved(job.size - new)
             except Skip as e:
                 self._cleanup()
                 job.state, job.message = "skipped", str(e)
@@ -2558,6 +2842,148 @@ class Api:
         self._emit("finished", cancelled=self._engine.cancel_event.is_set(),
                     done=len(done), failed=sum(j.state == "error" for j in jobs),
                     before=sum(j.size for j in done), after=sum(j.new_size for j in done))
+
+    def _add_saved(self, n):
+        st = self._settings["stats"]
+        st["saved"] += max(0, int(n))
+        st["files"] += 1
+        self._save_settings()
+        self._emit("stats", stats=dict(st))
+
+    def reset_stats(self):
+        self._settings["stats"] = {"saved": 0, "files": 0}
+        self._save_settings()
+        return dict(self._settings["stats"])
+
+    # -- clipboard
+
+    def copy_files(self, ids):
+        """Put the pressed files of these belt items on the clipboard."""
+        paths = [j.out_path for i in ids or [] if (j := self._jobs.get(i))
+                 and j.state == "done" and j.out_path and os.path.isfile(j.out_path)]
+        if not paths:
+            return {"error": "Nothing pressed to copy yet."}
+        if not copy_files(paths):
+            return {"error": "Couldn't reach the clipboard. Try again."}
+        return {"ok": True, "count": len(paths)}
+
+    def paste(self):
+        """Put what's on the clipboard on the belt: copied files, or a copied picture
+        (a screenshot), which is saved as a PNG and pressed into Downloads."""
+        what, got = read_clipboard()
+        if what == "files":
+            return {**self.add_paths(got), "pasted": "files"}
+        if what == "picture":
+            folder = pasted_dir()
+            try:
+                os.makedirs(folder, exist_ok=True)
+                path = unique_in(folder, time.strftime("Pasted picture %Y-%m-%d %H.%M.%S.png"))
+                pic = got if got.mode in ("RGB", "RGBA", "L", "LA", "P") else got.convert("RGBA")
+                pic.save(path, "PNG")
+            except OSError as e:
+                return {"error": f"Couldn't keep the pasted picture: {e}"}
+            res = self.add_paths([path])
+            for j in res["added"]:
+                self._jobs[j["id"]].dest = downloads_dir()
+            return {**res, "pasted": "picture"}
+        return {"added": [], "empty": True}
+
+    # -- GIFs and stickers
+
+    CLIP_MAX = {"gif": 30.0, "sticker": 10.0}            # seconds
+    CLIP_LIMIT = {"gif": 10 * MB, "sticker": 500 * 1024}  # Discord's free limit, WhatsApp's sticker limit
+
+    def clip_make(self, job_id, opts):
+        """Make a looping GIF or WebP sticker from part of a video, in the background.
+        Sends "clip" events; the finished picture comes from clip_result()."""
+        job = self._jobs.get(job_id)
+        if not job or job.kind != "Video":
+            return {"error": "Pick a video first."}
+        if self._clip and self._clip._proc:
+            return {"error": "Already making one."}
+        opts = opts or {}
+        fmt = "sticker" if opts.get("format") == "sticker" else "gif"
+        try:
+            start, end = float(opts.get("start") or 0), float(opts.get("end") or 0)
+            width = max(120, min(1280, int(opts.get("width") or 480)))
+            fps = max(5, min(30, int(opts.get("fps") or 15)))
+            limit = float(opts.get("limit_kb") or 0) * 1024
+        except (TypeError, ValueError):
+            return {"error": "Those settings don't look right."}
+        if end - start < 0.5:
+            return {"error": "Pick at least half a second."}
+        if end - start > self.CLIP_MAX[fmt] + 0.05:
+            what = "Stickers" if fmt == "sticker" else "GIFs"
+            return {"error": f"{what} can be up to {int(self.CLIP_MAX[fmt])} seconds. Pick a shorter part."}
+        if fmt == "sticker":
+            limit = min(limit or self.CLIP_LIMIT["sticker"], self.CLIP_LIMIT["sticker"])
+        if self._clip is None:
+            self._clip = self._side_engine()
+        eng = self._clip
+        eng.cancel_event.clear()
+        folder = self._settings.get("out_dir") or job.dest or os.path.dirname(job.path)
+        if not os.path.isdir(folder):
+            folder = os.path.dirname(job.path)
+        stem = os.path.splitext(os.path.basename(job.path))[0]
+        out = unique_in(folder, f"{stem} {'sticker.webp' if fmt == 'sticker' else 'clip.gif'}")
+        threading.Thread(target=self._clip_work, daemon=True,
+                         args=(eng, job, fmt, start, end - start, width, fps, int(limit), out)).start()
+        return {"ok": True}
+
+    def _clip_work(self, eng, job, fmt, start, length, width, fps, limit, out):
+        last = [0.0]
+
+        def report(frac, attempt):
+            now = time.monotonic()
+            if now - last[0] >= 0.15 or frac >= 1.0 or frac == 0:
+                last[0] = now
+                self._emit("clip", stage="progress", frac=frac, attempt=attempt or 0)
+
+        self._clip_out = None
+        try:
+            path, w, f = eng.make_clip(job.path, start, length, fmt, width, fps, limit, out, report)
+        except Cancelled:
+            if os.path.exists(out):
+                os.remove(out)
+            self._emit("clip", stage="cancelled")
+            return
+        except Exception as e:  # noqa: BLE001
+            if os.path.exists(out):
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+            self._emit("clip", stage="error", message=str(e) or e.__class__.__name__)
+            return
+        self._clip_out = path
+        size = os.path.getsize(path)
+        self._emit("clip", stage="done", name=os.path.basename(path), size=size, width=w, fps=f,
+                   format=fmt, path=path)
+
+    def clip_result(self):
+        """The finished GIF or sticker as a data: URL, if it's small enough to show."""
+        p = self._clip_out
+        if not p or not os.path.isfile(p) or os.path.getsize(p) > 12 * MB:
+            return None
+        import base64
+        mime = "image/webp" if p.lower().endswith(".webp") else "image/gif"
+        with open(p, "rb") as f:
+            return f"data:{mime};base64," + base64.b64encode(f.read()).decode()
+
+    def clip_cancel(self):
+        if self._clip:
+            self._clip.cancel()
+        return True
+
+    def clip_copy(self):
+        ok = bool(self._clip_out) and copy_files([self._clip_out])
+        return {"ok": True} if ok else {"error": "Couldn't reach the clipboard. Try again."}
+
+    def clip_reveal(self):
+        if self._clip_out and os.path.exists(self._clip_out):
+            reveal(self._clip_out)
+            return True
+        return False
 
     def _cleanup(self):
         p = self._engine.current_out
@@ -2912,6 +3338,9 @@ class Api:
         self.set_chrome(*(self._chrome or (rail, text, dark)))
 
     def _on_closing(self, window=None):
+        for side in (self._pv, self._clip):   # stop a preview or GIF that's still being made
+            if side:
+                side.cancel()
         if self._running:
             self._engine.cancel()
             if self._worker:

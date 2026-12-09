@@ -17,7 +17,8 @@ const SPEED_HINT = {
   instant: "One fast pass{gpu}. Small targets get two careful passes on the CPU instead, so they still look good.",
   best: "Two slow passes on the CPU. Sharpest result, takes longer.",
 };
-const KIND_ICON = { Video: "i-video", Audio: "i-audio", Image: "i-image", File: "i-file" };
+const KIND_ICON = { Video: "i-video", Audio: "i-audio", Image: "i-image", PDF: "i-pdf", File: "i-file" };
+const MOD = () => (document.body.classList.contains("mac") ? "⌘" : "Ctrl");
 const FINAL = ["done", "skipped", "error", "cancelled"];
 
 /* ---------------------------------------------------------------- utils */
@@ -215,14 +216,16 @@ function makeItem(j) {
   const nm = el("div", "nm");
   nm.append(el("b", null, j.name), el("span"));
   const sz = el("div", "sz");
-  const btn = el("button", "iconbtn");
-  li.append(th, nm, sz, btn);
+  const acts = el("div", "acts");
+  acts.append(el("button", "iconbtn"), el("button", "iconbtn"));
+  li.append(th, nm, sz, acts);
   return li;
 }
 
 function fillItem(li, j, where) {
   li.setAttribute("aria-selected", String(S.sel.has(j.id)));
-  const [th, nm, sz, btn] = li.children;
+  const [th, nm, sz, acts] = li.children;
+  const [cp, btn] = acts.children;
   const sub = nm.children[1];
   if (where === "wait") {
     const dir = j.path.replace(/[\\/][^\\/]*$/, "");
@@ -236,6 +239,7 @@ function fillItem(li, j, where) {
     btn.replaceChildren(icon("i-x"));
     btn.onclick = (e) => { e.stopPropagation(); removeJobs([j.id]); };
     btn.disabled = false;
+    cp.hidden = true;
   } else {
     const [line, bad] = doneLine(j);
     sub.textContent = line;
@@ -252,6 +256,11 @@ function fillItem(li, j, where) {
     btn.replaceChildren(icon("i-open"));
     btn.onclick = (e) => { e.stopPropagation(); api.reveal(j.id); };
     btn.disabled = false;
+    cp.hidden = j.state !== "done";
+    if (!cp.firstChild) cp.append(icon("i-copy"));
+    cp.title = "Copy the file, then paste it into a chat or email";
+    cp.setAttribute("aria-label", "Copy " + j.name);
+    cp.onclick = (e) => { e.stopPropagation(); copyJobs([j.id]); };
   }
   const tu = picFor(j.id);
   th.style.backgroundImage = tu ? `url("${tu}")` : "";
@@ -335,6 +344,51 @@ function handleAdded(res) {
   pumpThumbs();
 }
 
+/* ------------------------------------------------------ clipboard & stats */
+
+async function copyJobs(ids) {
+  const r = await api.copy_files(ids);
+  if (r.error) { toast(r.error, true); return; }
+  toast(`${r.count > 1 ? r.count + " files" : "File"} copied. Paste with ${MOD()}+V into Discord, WhatsApp, an email or a folder.`);
+}
+
+async function pasteIn() {
+  const r = await api.paste();
+  if (r.error) { toast(r.error, true); return; }
+  if (r.empty) { toast(`Nothing to paste. Copy a file or take a screenshot first, then press ${MOD()}+V here.`); return; }
+  handleAdded(r);
+  const n = (r.added || []).length;
+  if (!n) return;
+  if (r.pasted === "picture") toast("Picture pasted. Its pressed copy goes to your Downloads folder.");
+  else toast(`${n} file${n > 1 ? "s" : ""} pasted${S.running ? " into the queue" : ""}.`);
+}
+
+const SV = { shown: 0, raf: 0 };
+function paintSaved(st, bump) {
+  S.stats = st || { saved: 0, files: 0 };
+  const { saved, files } = S.stats;
+  $("saved").hidden = !files;
+  $("cpSaved").textContent = files ? `${fmt(saved)} · ${files.toLocaleString()} file${files > 1 ? "s" : ""}` : "Nothing yet";
+  if (!files) { SV.shown = 0; return; }
+  $("savedTxt").textContent = `saved · ${files.toLocaleString()} file${files > 1 ? "s" : ""}`;
+  // the needle sweeps on a log scale: 1 MB a little way round, 1 TB pinned
+  const turn = Math.min(1, Math.log10(1 + saved / MiB) / 6);
+  $("savedNeedle").style.transform = `rotate(${-120 + 240 * turn}deg)`;
+  cancelAnimationFrame(SV.raf);
+  const from = SV.shown, to = saved;
+  if (!bump || S.prefs.motion === "calm" || from >= to) { SV.shown = to; $("savedNum").textContent = fmt(to); return; }
+  const t0 = performance.now(), dur = 1100;
+  const step = (now) => {
+    const k = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - k, 3);
+    SV.shown = from + (to - from) * e;
+    $("savedNum").textContent = fmt(SV.shown);
+    if (k < 1) SV.raf = requestAnimationFrame(step);
+  };
+  SV.raf = requestAnimationFrame(step);
+  const box = $("saved");
+  box.classList.remove("bump"); void box.offsetWidth; box.classList.add("bump");
+}
+
 /* ---------------------------------------------------------------- press */
 
 const PLATE = 16;
@@ -365,7 +419,9 @@ function renderStage() {
     tag.style.bottom = b + PLATE + 8 + "px";
   };
 
+  const gauge = (g) => { $("gaugeNeedle").style.transform = `rotate(${-125 + 250 * g}deg)`; };
   if (!j) {
+    gauge(0);
     slab.style.opacity = "0";
     tag.hidden = true;
     place(0, false);
@@ -416,6 +472,8 @@ function renderStage() {
   const slabH = Math.max(5, Math.round(ratio * maxH));
   slab.style.opacity = "1";
   slab.style.setProperty("--gap", (3 + 13 * ratio).toFixed(1) + "px");
+  slab.style.setProperty("--sq", (0.42 * (1 - ratio)).toFixed(3));   // squeezed pictures darken at the edges
+  gauge(j.state === "working" ? 0.32 + 0.6 * (p ? p.frac : 0) : j.state === "queued" ? 0.05 : 0);
   const img = picFor(j.id);
   slab.classList.toggle("has-img", !!img);
   if (img) slab.style.setProperty("--img", `url("${img}")`); else slab.style.removeProperty("--img");
@@ -450,10 +508,17 @@ function renderStage() {
 }
 
 function paintTools(j) {
-  const can = !!j && (j.kind === "Video" || j.kind === "Audio") && j.state !== "working";
-  $("tools").hidden = !can;
-  if (!can) return;
-  $("previewBtn").hidden = j.kind !== "Video";
+  const idle = !!j && j.state !== "working";
+  const done = idle && j.state === "done";
+  const cuttable = idle && !done && (j.kind === "Video" || j.kind === "Audio");
+  const gif = idle && j.kind === "Video";
+  $("tools").hidden = !(cuttable || gif || done);
+  if ($("tools").hidden) return;
+  $("trimBtn").hidden = !cuttable;
+  $("previewBtn").hidden = !cuttable || j.kind !== "Video";
+  $("gifBtn").hidden = !gif;
+  $("copyBtn").hidden = $("revealBtn").hidden = !done;
+  for (const b of ["gifBtn", "copyBtn", "revealBtn"]) $(b).dataset.id = j.id;
   $("previewBtn").disabled = S.running;
   $("trimBtn").classList.toggle("on", !!j.trim);
   $("trimTag").hidden = !j.trim;
@@ -1197,6 +1262,162 @@ function wirePreview() {
   $("previewBtn").onclick = () => openPreview($("previewBtn").dataset.id);
 }
 
+/* ------------------------------------------------------------- GIF maker */
+
+const GF = { id: null, ret: null, dur: 0, fmt: "gif", width: 480, fps: 15, busy: false, limit: "10", unit: "MB" };
+const GIF_MAX = { gif: 30, sticker: 10 };
+
+function gifRange() {
+  const a = parseT($("gifStart").value), b = parseT($("gifEnd").value);
+  const max = GIF_MAX[GF.fmt];
+  let err = "";
+  if (Number.isNaN(a) || Number.isNaN(b)) err = "Type times like 0:05.0";
+  else if (GF.dur && b > GF.dur + 0.05) err = `The video ends at ${fmtT(GF.dur)}`;
+  else if (b - a < 0.5) err = "Pick at least half a second";
+  else if (b - a > max + 0.05) err = `${GF.fmt === "sticker" ? "Stickers" : "GIFs"} can be up to ${max} seconds`;
+  return { a, b, err };
+}
+
+function paintGif() {
+  const sticker = GF.fmt === "sticker";
+  document.querySelectorAll("#gifFmt button").forEach((x) => x.setAttribute("aria-checked", String(x.dataset.v === GF.fmt)));
+  document.querySelectorAll("#gifWidth button").forEach((x) => x.setAttribute("aria-checked", String(+x.dataset.v === GF.width)));
+  document.querySelectorAll("#gifFps button").forEach((x) => x.setAttribute("aria-checked", String(+x.dataset.v === GF.fps)));
+  $("gifTitle").textContent = sticker ? "STICKER MAKER" : "GIF MAKER";
+  $("gifFmtHint").textContent = sticker
+    ? "Animated WebP, 512 × 512, under 500 KB: ready for WhatsApp"
+    : "Plays anywhere: Discord, chats, websites";
+  $("gifSizeField").hidden = sticker;
+  $("gifLimit").disabled = $("gifUnit").disabled = sticker || GF.busy;
+  if (sticker) { $("gifLimit").value = "500"; $("gifUnit").value = "KB"; }
+  else { $("gifLimit").value = GF.limit; $("gifUnit").value = GF.unit; }
+  $("gifLimitHint").textContent = sticker ? "WhatsApp's sticker limit" : "10 MB fits Discord without Nitro";
+  const { a, b, err } = gifRange();
+  $("gifLen").textContent = err && Number.isNaN(b - a) ? "" : `${Math.max(0, b - a).toFixed(1)} s`;
+  $("gifRangeHint").textContent = err || (GF.dur ? `Up to ${GIF_MAX[GF.fmt]} s. Short clips look best.` : "");
+  $("gifRangeHint").classList.toggle("bad", !!err);
+  for (const id of ["gifStart", "gifEnd"]) $(id).disabled = GF.busy;
+  document.querySelectorAll(".gif-side .seg button").forEach((x) => { x.disabled = GF.busy; });
+  $("gifGo").disabled = GF.busy || !!err || !GF.dur;
+}
+
+async function openGif(id) {
+  const j = S.jobs.find((x) => x.id === id);
+  if (!j || j.kind !== "Video") return;
+  Object.assign(GF, { id, ret: document.activeElement, dur: 0, busy: false });
+  $("gifName").textContent = j.name;
+  const still = picFor(id);
+  $("gifStill").hidden = !still;
+  if (still) $("gifStill").src = still;
+  $("gifImg").hidden = true;
+  $("gifWait").hidden = true;
+  $("gifBadge").hidden = true;
+  $("gifResult").textContent = "";
+  $("gifCopy").hidden = $("gifReveal").hidden = true;
+  $("gifGo").querySelector("span").textContent = "Make it";
+  $("gifStart").value = $("gifEnd").value = "";
+  paintGif();
+  openModal($("gifVeil"));
+  const info = await api.media_info(id);
+  if (GF.id !== id) return;
+  if (!info || info.error) { closeGif(); toast((info && info.error) || "Couldn't read that video.", true); return; }
+  GF.dur = info.duration;
+  const [a, b] = info.trim || [0, info.duration];
+  $("gifStart").value = fmtT(a);
+  $("gifEnd").value = fmtT(Math.min(b, a + Math.min(5, GIF_MAX[GF.fmt])));
+  paintGif();
+}
+
+function closeGif() {
+  if (!GF.id) return;
+  if (GF.busy) api.clip_cancel();
+  GF.id = null; GF.busy = false;
+  closeModal($("gifVeil"));
+  GF.ret?.focus?.();
+}
+
+async function makeGif() {
+  const { a, b, err } = gifRange();
+  if (err || !GF.id) return;
+  if (GF.fmt === "gif") { GF.limit = $("gifLimit").value.trim(); GF.unit = $("gifUnit").value; }
+  const kb = GF.fmt === "sticker" ? 500 : (parseFloat(GF.limit) || 0) * (GF.unit === "MB" ? 1024 : 1);
+  GF.busy = true;
+  $("gifWait").hidden = false;
+  $("gifImg").hidden = true;
+  $("gifBadge").hidden = true;
+  $("gifStop").hidden = false;
+  $("gifBar").style.width = "0";
+  $("gifMsg").textContent = GF.fmt === "sticker" ? "Making your sticker…" : "Making your GIF…";
+  $("gifSub").textContent = `${fmtT(a)} to ${fmtT(b)}` + (kb ? ` · under ${fmt(kb * 1024)}` : "");
+  $("gifResult").textContent = "";
+  $("gifCopy").hidden = $("gifReveal").hidden = true;
+  paintGif();
+  const r = await api.clip_make(GF.id, { format: GF.fmt, start: a, end: b, width: GF.width, fps: GF.fps, limit_kb: kb });
+  if (r.error) gifFailed(r.error);
+}
+
+function gifFailed(msg) {
+  GF.busy = false;
+  $("gifWait").hidden = false;
+  $("gifMsg").textContent = "Couldn't make it";
+  $("gifSub").textContent = msg;
+  $("gifStop").hidden = true;
+  paintGif();
+}
+
+async function showGif(e) {
+  const url = await api.clip_result();
+  if (!GF.id) return;
+  GF.busy = false;
+  $("gifWait").hidden = true;
+  if (url) { $("gifImg").src = url; $("gifImg").hidden = false; $("gifStill").hidden = true; }
+  $("gifBadge").textContent = `${fmt(e.size)} · ${e.format === "sticker" ? "512 × 512" : e.width + " px wide"} · ${e.fps} fps`;
+  $("gifBadge").hidden = false;
+  $("gifResult").textContent = `Saved as ${e.name}` + (url ? "" : ". It's big, so it isn't shown here.");
+  $("gifCopy").hidden = $("gifReveal").hidden = false;
+  $("gifGo").querySelector("span").textContent = "Make again";
+  paintGif();
+  $("gifCopy").focus({ preventScroll: true });
+}
+
+function wireGif() {
+  const pick = (seg, key, num) => document.querySelectorAll(`#${seg} button`).forEach((x) => x.addEventListener("click", () => {
+    if (GF.busy) return;
+    GF[key] = num ? +x.dataset.v : x.dataset.v;
+    if (key === "fmt") {   // stickers are short: pull the end in if the part is too long
+      const { a, b } = gifRange();
+      if (!Number.isNaN(a) && b - a > GIF_MAX[GF.fmt]) $("gifEnd").value = fmtT(a + GIF_MAX[GF.fmt]);
+    }
+    paintGif();
+  }));
+  pick("gifFmt", "fmt", false);
+  pick("gifWidth", "width", true);
+  pick("gifFps", "fps", true);
+  for (const id of ["gifStart", "gifEnd"]) $(id).addEventListener("input", paintGif);
+  for (const id of ["gifStart", "gifEnd"]) $(id).addEventListener("change", () => {
+    const v = parseT($(id).value);
+    if (!Number.isNaN(v)) $(id).value = fmtT(Math.min(GF.dur || v, v));
+    paintGif();
+  });
+  $("gifLimit").addEventListener("input", () => { GF.limit = $("gifLimit").value.trim(); });
+  $("gifUnit").addEventListener("change", () => { GF.unit = $("gifUnit").value; });
+  $("gifGo").onclick = makeGif;
+  $("gifStop").onclick = () => { api.clip_cancel(); };
+  $("gifCopy").onclick = async () => {
+    const r = await api.clip_copy();
+    r.error ? toast(r.error, true) : toast(`Copied. Paste with ${MOD()}+V into a chat.`);
+  };
+  $("gifReveal").onclick = () => api.clip_reveal();
+  $("gifClose").onclick = closeGif;
+  $("gifVeil").addEventListener("mousedown", (e) => { if (e.target === $("gifVeil")) closeGif(); });
+  $("gifBox").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.stopPropagation(); closeGif(); }
+    if (e.key === "Enter" && e.target.tagName === "INPUT" && !$("gifGo").disabled) makeGif();
+    trapFocus($("gifBox"), e);
+  });
+  $("gifBtn").onclick = () => openGif($("gifBtn").dataset.id);
+}
+
 /* -------------------------------------------------------------- tutorial */
 
 const TOUR = [
@@ -1291,6 +1512,11 @@ const TIPS = {
   '.chip[data-mb="500"]': "500 MB: Discord Nitro",
   "#trimBtn": "Keep only part of this video or song. A shorter clip gets more data per second, so it looks better at the same size.",
   "#previewBtn": "Press a 5-second piece with these settings and compare it with the original before pressing the whole video.",
+  "#gifBtn": "Turn a few seconds of this video into a looping GIF, or an animated sticker for WhatsApp",
+  "#copyBtn": "Copy the pressed file, then paste it straight into Discord, WhatsApp, an email or a folder",
+  "#revealBtn": "Open the folder with the pressed file",
+  "#saved": "Space Condenser has saved you so far, across every press",
+  "#emptyPaste": "Paste a screenshot or copied files onto the belt",
   "#themeShuffle": "Jump to a random theme",
   "#pvPlay": "Open the 5-second sample in your video player to see it moving",
   '.chip[data-mb=""]': "No limit. Files just get smaller, using Pressure.",
@@ -1423,6 +1649,16 @@ const H = {
     else if (e.stage === "error") previewFailed(e.message);
     else if (e.stage === "done") showPreview();
   },
+  clip(e) {
+    if (!GF.id) return;
+    if (e.stage === "progress") {
+      $("gifBar").style.width = (e.frac * 100).toFixed(1) + "%";
+      if (e.attempt) $("gifMsg").textContent = `Squeezing it under the limit · try ${e.attempt + 1}`;
+    } else if (e.stage === "error") gifFailed(e.message);
+    else if (e.stage === "cancelled") { GF.busy = false; $("gifWait").hidden = true; if ($("gifStill").src) $("gifStill").hidden = false; paintGif(); }
+    else if (e.stage === "done") showGif(e);
+  },
+  stats(e) { paintSaved(e.stats, true); },
   "share-log"(e) { logLine(e.msg); },
   "share-hint"(e) { $("otherHint").textContent = e.msg; },
   recv(e) { setRecvCard(e.id, e); },
@@ -1487,6 +1723,20 @@ function wire() {
   };
   $("go").onclick = press;
   $("share").onclick = openDrawer;
+  $("emptyPaste").onclick = pasteIn;
+  $("copyBtn").onclick = () => copyJobs([$("copyBtn").dataset.id]);
+  $("revealBtn").onclick = () => api.reveal($("revealBtn").dataset.id);
+  $("cpSavedReset").onclick = async () => {
+    const b = $("cpSavedReset");
+    clearTimeout(b._t);
+    if (!b.classList.contains("sure")) {
+      b.classList.add("sure"); b.textContent = "Sure? Click again";
+      b._t = setTimeout(() => { b.classList.remove("sure"); b.textContent = "Reset the counter"; }, 3000);
+      return;
+    }
+    b.classList.remove("sure"); b.textContent = "Reset the counter";
+    paintSaved(await api.reset_stats());
+  };
 
   for (const id of ["waitList", "doneList"]) {
     const ul = $(id);
@@ -1538,6 +1788,18 @@ function wire() {
     if (e.key === "Escape" && S.drawer) closeDrawer();
     if ((e.ctrlKey || e.metaKey) && e.key === "," && !T.on) { e.preventDefault(); openPanel(); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") { e.preventDefault(); add(); }
+    const typing = e.target.closest?.("input, textarea, select, [contenteditable]");
+    const modal = S.drawer || T.on || !$("cpVeil").hidden || [...document.querySelectorAll(".mveil")].some((v) => !v.hidden);
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !typing && !modal) {
+      const k = e.key.toLowerCase();
+      if (k === "v") { e.preventDefault(); pasteIn(); }
+      if (k === "c" && !String(window.getSelection())) {
+        const sel = [...S.sel].filter((id) => S.jobs.find((j) => j.id === id && j.state === "done"));
+        const st = stageJob();
+        const ids = sel.length ? sel : st && st.state === "done" ? [st.id] : [];
+        if (ids.length) { e.preventDefault(); copyJobs(ids); }
+      }
+    }
   });
 
   let depth = 0;
@@ -1575,6 +1837,8 @@ async function init() {
     $("cmText").textContent = '"Compress with Condenser" in Finder\'s Quick Actions';
   }
   $("maxmb").textContent = st.max_mb.toLocaleString();
+  document.querySelectorAll("kbd[data-mod]").forEach((k) => { k.textContent = MOD(); });
+  if (st.platform === "mac") TIPS["#add"] = TIPS["#add"].replace("Ctrl+O", "⌘O");
   const s = st.settings;
   $("target").value = s.target_mb || "";
   setLevel(s.level || "Balanced");
@@ -1594,6 +1858,7 @@ async function init() {
   syncTarget();
   S.prefs = { ...PREF_DEFAULTS, ...(s.prefs || {}) };
   applyPrefs();
+  paintSaved(st.stats);
   $("cpVersion").textContent = `CONDENSER ${st.version || "dev"}`;
   $("cpInstalled").textContent = st.version || "dev";
   renderAll(); renderStage();
@@ -1609,6 +1874,7 @@ buildThemes();
 wirePanel();
 wireTrim();
 wirePreview();
+wireGif();
 wireTour();
 wireTips();
 setLevel("Balanced");
