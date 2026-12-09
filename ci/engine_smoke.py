@@ -153,6 +153,49 @@ except ImportError:
 except Exception as x:
     check("HEIC photo", False, repr(x))
 
+# the Convert, Fix and Clean tabs
+def tab(path, **k):
+    job = c.Job(path=path, kind=c.kind_of(path), size=os.path.getsize(path))
+    try:
+        return e.condense(job, O(**k), lambda *a: None), job
+    except Exception as x:  # noqa: BLE001
+        return repr(x), job
+
+def streams(path):
+    return [s.get("codec_name") for s in e.probe(path).get("streams", [])]
+
+for fmt in ("mp4", "mkv"):
+    r, j = tab(clip, mode="convert", conv_video=fmt)
+    check(f"convert video to {fmt}", r.endswith("." + fmt) and "h264" in streams(r) or fmt == "mkv" and r.endswith(".mkv"), f"{r} {j.action}")
+for fmt in ("mp3", "m4a", "wav"):
+    r, j = tab(clip, mode="convert", conv_video=fmt)
+    check(f"video sound to {fmt}", r.endswith("." + fmt) and len(streams(r)) == 1, r)
+r, j = tab(song, mode="convert", conv_audio="flac")
+check("song to flac", r.endswith(".flac"), r)
+if e.has_encoder("libvpx-vp9"):
+    r, j = tab(clip, mode="convert", conv_video="webm")
+    check("convert video to webm", r.endswith(".webm") and "vp9" in streams(r), r)
+else:
+    print("INFO no libvpx-vp9 in this ffmpeg: WebM is unavailable")
+r, j = tab(photo, mode="convert", conv_photo="jpg")
+check("photo to jpg", r.endswith(".jpg"), r)
+r, j = tab(clip, mode="fix", fix_rotate=90, fix_crop="9:16")
+v = [s for s in e.probe(r)["streams"] if s.get("codec_type") == "video"][0] if r.endswith(".mp4") else {}
+check("fix video: turn and crop", v.get("width", 0) < v.get("height", 0), f"{v.get('width')}x{v.get('height')} {j.action}")
+r, j = tab(photo, mode="fix", fix_crop="1:1")
+from PIL import Image
+check("fix photo: square", r.endswith(".png") and Image.open(r).size[0] == Image.open(r).size[1], r)
+tagged = make("tagged.mp4", ["-i", clip, "-t", "2", "-c:v", "libx264", "-c:a", "aac", "-metadata", "location=+40.7-074.0/",
+                             "-metadata", "title=secret"])
+r, j = tab(tagged, mode="clean")
+tags = e.probe(r).get("format", {}).get("tags", {}) if r.endswith(".mp4") else {"error": r}
+check("clean video", "location" not in tags and "title" not in tags, tags)
+ex = Image.Exif(); ex[0x0112] = 6; ex[0x8825] = {1: "N", 2: (40.0, 0.0, 0.0)}
+gpsjpg = os.path.join(d, "gps.jpg")
+Image.open(photo).convert("RGB").save(gpsjpg, quality=85, exif=ex.tobytes())
+r, j = tab(gpsjpg, mode="clean")
+check("clean photo", r.endswith(".jpg") and dict(Image.open(r).getexif()) == {0x0112: 6}, r)
+
 # Mac: the Finder Quick Action is a valid workflow that runs
 if sys.platform == "darwin":
     services = tempfile.mkdtemp()

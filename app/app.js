@@ -10,7 +10,17 @@ const S = {
   running: false, runTarget: 0, runIndex: 0, runTotal: 0,
   level: "Balanced", speed: "instant", drawer: false, maxmb: 5000, gpu: null,
   disp: {}, est: {}, thumbs: {}, anims: {}, doneAt: {}, seen: new Set(),
+  mode: "compress", runMode: "compress",
+  conv: { video: "mp4", photo: "jpg", audio: "mp3" }, fix: { rotate: 0, flip: false, crop: "" }, clean: "all",
 };
+/* the tabs: what the big button does */
+const MODE = {
+  compress: { btn: "PRESS", ing: "Pressing", done: "pressed" },
+  convert: { btn: "CONVERT", ing: "Converting", done: "converted" },
+  fix: { btn: "FIX", ing: "Fixing", done: "fixed" },
+  clean: { btn: "CLEAN", ing: "Cleaning", done: "cleaned" },
+};
+const runMode = () => (S.running ? S.runMode : S.mode);
 let api = null;
 
 const SPEED_HINT = {
@@ -119,6 +129,10 @@ function readSettings() {
     max_res: res === "auto" ? "auto" : res ? Number(res) : null,
     img_format: $("imgfmt").value,
     fps_cap: $("fps").checked,
+    mode: S.mode,
+    conv_video: S.conv.video, conv_photo: S.conv.photo, conv_audio: S.conv.audio,
+    fix_rotate: S.fix.rotate, fix_flip: S.fix.flip, fix_crop: S.fix.crop,
+    clean_what: S.clean,
   };
 }
 let saveT;
@@ -132,7 +146,7 @@ function syncTarget() {
   $("targetBox").toggleAttribute("data-bad", !ok);
   const v = ok && targetRaw() ? String(parseFloat(targetRaw())) : "";
   const mb = $("unit").value === "MB" || v === "";
-  document.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", String(mb && c.dataset.mb === v)));
+  document.querySelectorAll("#sizeChips .chip").forEach((c) => c.setAttribute("aria-pressed", String(mb && c.dataset.mb === v)));
   return ok;
 }
 
@@ -145,9 +159,76 @@ function setSpeed(v) {
   document.querySelectorAll("#speed button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.v === v)));
   $("speed").title = SPEED_HINT[v].replace("{gpu}", S.gpu ? ` on your ${S.gpu} graphics chip` : "");
 }
+function radio(id, v) {
+  document.querySelectorAll(`#${id} [role="radio"]`).forEach((b) => {
+    const on = (b.dataset.v ?? b.dataset.crop) === String(v);
+    b.setAttribute("aria-checked", String(on));
+    b.tabIndex = on ? 0 : -1;
+  });
+}
+function setMode(m, focus) {
+  if (!MODE[m]) m = "compress";
+  S.mode = m;
+  document.querySelectorAll("#modes [role=tab]").forEach((t) => {
+    const on = t.dataset.m === m;
+    t.setAttribute("aria-selected", String(on));
+    t.tabIndex = on ? 0 : -1;
+    if (on && focus) t.focus();
+  });
+  document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === "pane-" + m));
+  document.body.dataset.mode = m;
+  paintNotes();
+  setBusy();
+  renderLists();
+  renderStage();
+}
+function paintModes() {
+  $("convVideo").value = S.conv.video;
+  radio("convPhoto", S.conv.photo);
+  radio("convAudio", S.conv.audio);
+  radio("fixTurn", S.fix.rotate);
+  $("fixFlip").checked = S.fix.flip;
+  radio("cropChips", S.fix.crop);
+  radio("cleanWhat", S.clean);
+  paintNotes();
+}
+function fixWords() {
+  const f = S.fix;
+  return [f.rotate === 90 ? "turn right" : f.rotate === 270 ? "turn left" : f.rotate === 180 ? "turn upside down" : "",
+    f.flip ? "mirror" : "", f.crop ? `crop to ${f.crop}` : ""].filter(Boolean);
+}
+function modePlan(kind) {   // a few words on what will happen, for the press caption
+  const m = runMode();
+  if (m === "convert") {
+    if (kind === "Video") return ["mp3", "m4a", "wav"].includes(S.conv.video) ? `sound to ${S.conv.video.toUpperCase()}` : `to ${S.conv.video === "webm" ? "WebM" : S.conv.video.toUpperCase()}`;
+    if (kind === "Image") return `to ${S.conv.photo === "webp" ? "WebP" : S.conv.photo.toUpperCase()}`;
+    if (kind === "Audio") return `to ${S.conv.audio.toUpperCase()}`;
+    return "not converted: videos, photos and songs only";
+  }
+  if (m === "fix") {
+    if (kind !== "Video" && kind !== "Image") return "not fixed: videos and photos only";
+    const w = fixWords();
+    return w.length ? w.join(", ") : "pick a turn, mirror or crop";
+  }
+  if (m === "clean") return kind === "File" ? "not cleaned: photos, videos, songs and PDFs only" : S.clean === "location" ? "remove the location" : "remove hidden info";
+  return "";
+}
+function paintNotes() {
+  const v = S.conv.video;
+  $("convNote").innerHTML = ["mp3", "m4a", "wav"].includes(v)
+    ? `Videos keep <b>just their sound</b>. Photos and songs get the new format at the same quality.`
+    : `Same quality, new format. Most videos take seconds, since the picture often doesn't need redoing.`;
+  const w = fixWords();
+  $("fixNote").innerHTML = w.length
+    ? `Will <b>${w.join(", ")}</b> every video and photo. Videos are saved as MP4.`
+    : `Pick a turn, a mirror or a crop. Works on videos and photos.`;
+  $("cleanNote").innerHTML = S.clean === "location"
+    ? `Takes out only <b>where it was taken</b>. Camera and date info stay.`
+    : `Takes out <b>GPS location</b>, camera model, dates, names and edit history. The picture and sound stay exactly as they are.`;
+}
 function setOutDir(path) {
   $("outdir").firstElementChild.textContent = path || "Next to originals";
-  $("outdir").title = path || "Choose where condensed files go";
+  $("outdir").title = path || "Choose where new files go";
   $("outreset").hidden = !path;
 }
 
@@ -197,9 +278,11 @@ function upsert(job) {
 }
 
 function doneLine(j) {
-  const t = j.kind === "Video" || j.kind === "Image" ? (S.running ? S.runTarget : targetBytes()) : 0;
+  const t = !j.action && (j.kind === "Video" || j.kind === "Image") ? (S.running ? S.runTarget : targetBytes()) : 0;
   switch (j.state) {
-    case "done": return t && j.new_size > t ? ["Done, over target", true] : [`was ${fmt(j.size)}`, false];
+    case "done":
+      if (j.action) return [j.action, false];
+      return t && j.new_size > t ? ["Done, over target", true] : [`was ${fmt(j.size)}`, false];
     case "skipped": return [j.message || "Kept original", false];
     case "error": return ["Failed: " + (j.message || "unknown error"), true];
     case "cancelled": return ["Cancelled", false];
@@ -251,7 +334,8 @@ function fillItem(li, j, where) {
     sz.className = "sz" + (j.state === "done" ? " after" : "");
     sz.replaceChildren();
     if (j.state === "done") {
-      sz.append(document.createTextNode(fmt(j.new_size)), el("small", null, `−${pct(j.size, j.new_size)}%`));
+      const ext = (j.out_path.match(/\.(\w+)$/) || [])[1] || "";
+      sz.append(document.createTextNode(fmt(j.new_size)), el("small", null, j.action ? ext.toUpperCase() : `−${pct(j.size, j.new_size)}%`));
     } else sz.textContent = fmt(j.size);
     btn.title = "Show in folder";
     btn.setAttribute("aria-label", "Show " + j.name + " in folder");
@@ -297,7 +381,7 @@ function renderLists() {
   $("waitEmpty").hidden = S.jobs.length > 0;
   $("doneEmpty").hidden = done.length > 0 || !S.jobs.length;
   $("waitSum").textContent = waiting.length ? `${waiting.length} · ${fmt(waiting.reduce((a, j) => a + j.size, 0))}` : "";
-  const ok = done.filter((j) => j.state === "done");
+  const ok = done.filter((j) => j.state === "done" && !j.action);
   const saved = ok.reduce((a, j) => a + j.size - j.new_size, 0);
   $("doneSum").innerHTML = ok.length ? `saved <b>${fmt(saved)}</b>` : "";
 }
@@ -305,7 +389,7 @@ function renderLists() {
 function renderSummary() {
   const s = $("summary");
   if (S.running) {
-    s.innerHTML = `Pressing <b>${S.runIndex + 1}</b> of <b>${S.runTotal}</b>`;
+    s.innerHTML = `${MODE[S.runMode].ing} <b>${S.runIndex + 1}</b> of <b>${S.runTotal}</b>`;
   } else if (S.jobs.length) {
     const total = S.jobs.reduce((a, j) => a + j.size, 0);
     s.innerHTML = `<b>${S.jobs.length}</b> file${S.jobs.length > 1 ? "s" : ""} · <b>${fmt(total)}</b>`;
@@ -317,7 +401,7 @@ function renderSummary() {
 function setBusy() {
   const go = $("go");
   go.classList.toggle("stop", S.running);
-  go.querySelector("span").textContent = S.running ? "STOP" : "PRESS";
+  go.querySelector("span").textContent = S.running ? "STOP" : MODE[S.mode].btn;
   go.querySelector("use").setAttribute("href", S.running ? "#i-stop" : "#i-press");
   go.disabled = false;
   $("clear").disabled = S.running;   // adding stays open: new files join the queue
@@ -461,6 +545,8 @@ function renderStage() {
   }
 
   const orig = j.size || 1;
+  const m = j.state === "done" ? (j.action ? "other" : "compress") : runMode();
+  if (m !== "compress") return renderStageOther(j, place, gauge, maxH);
   const targeted = j.kind === "Video" || j.kind === "Image";
   const t = targeted ? (S.running && j.state === "working" ? S.runTarget : targetBytes()) : 0;
   const p = S.prog[j.id];
@@ -541,12 +627,12 @@ function renderStage() {
 function paintTools(j) {
   const idle = !!j && j.state !== "working";
   const done = idle && j.state === "done";
-  const cuttable = idle && !done && (j.kind === "Video" || j.kind === "Audio");
+  const cuttable = idle && !done && (j.kind === "Video" || j.kind === "Audio") && S.mode !== "clean";
   const gif = idle && j.kind === "Video";
   $("tools").hidden = !(cuttable || gif || done);
   if ($("tools").hidden) return;
   $("trimBtn").hidden = !cuttable;
-  $("previewBtn").hidden = !cuttable || j.kind !== "Video";
+  $("previewBtn").hidden = !cuttable || j.kind !== "Video" || S.mode !== "compress";
   $("gifBtn").hidden = !gif;
   $("copyBtn").hidden = $("revealBtn").hidden = !done;
   for (const b of ["gifBtn", "copyBtn", "revealBtn"]) $(b).dataset.id = j.id;
@@ -556,6 +642,51 @@ function paintTools(j) {
   if (j.trim) $("trimTag").textContent = `${fmtT(j.trim[0], false)}–${fmtT(j.trim[1], false)}`;
   $("trimBtn").dataset.id = j.id;
   $("previewBtn").dataset.id = j.id;
+}
+
+/* Convert, Fix and Clean: the block is stamped but keeps its size */
+function renderStageOther(j, place, gauge, maxH) {
+  const slab = $("slab"), tag = $("rideTag"), p = S.prog[j.id];
+  const orig = j.size || 1;
+  let v = orig, word = null, cls = "", sub;
+  switch (j.state) {
+    case "done": v = j.new_size; cls = "ok"; sub = `${j.action} · was ${fmt(orig)}`; break;
+    case "working": sub = p ? `${MODE[S.runMode].ing} · ${Math.round(p.frac * 100)}%` : `Loading · ${fmt(orig)}`; break;
+    case "skipped": word = "KEPT"; sub = j.message || "Original kept"; break;
+    case "error": word = "FAILED"; cls = "bad"; sub = j.message; break;
+    case "cancelled": word = "STOPPED"; sub = "Cancelled before it finished"; break;
+    default: sub = "Next up · " + modePlan(j.kind);
+  }
+  const ratio = Math.min(1, Math.max(v / orig, 0.4)) * 0.62;
+  const slabH = Math.max(5, Math.round(ratio * maxH));
+  slab.style.opacity = "1";
+  slab.style.setProperty("--gap", (3 + 13 * ratio).toFixed(1) + "px");
+  slab.style.setProperty("--sq", "0");
+  gauge(j.state === "working" ? 0.32 + 0.6 * (p ? p.frac : 0) : j.state === "queued" ? 0.05 : 0);
+  const img = picFor(j.id);
+  slab.classList.toggle("has-img", !!img);
+  slab.draggable = j.state === "done";
+  slab.dataset.id = j.id;
+  if (slab.draggable) slab.dataset.tip = "Drag the new file into Discord, an email or a folder";
+  else delete slab.dataset.tip;
+  if (img) slab.style.setProperty("--img", `url("${img}")`); else slab.style.removeProperty("--img");
+  slab.classList.remove("thin");
+  const kindIcon = "#" + (KIND_ICON[j.kind] || "i-file");
+  $("slabIcon").setAttribute("href", kindIcon);
+  $("slabText").textContent = fmt(v);
+  tag.hidden = true;
+  $("chamber").classList.toggle("live", j.state === "working" && !!p);
+  place(slabH, ["working", "done"].includes(j.state));
+  $("targetLine").hidden = true;
+  const r = $("readout");
+  r.className = "readout " + cls;
+  if (word) r.textContent = word;
+  else {
+    const [num, unit] = parts(v);
+    r.innerHTML = num + `<small>${unit}</small>`;
+  }
+  $("capName").textContent = j.name;
+  $("capSub").textContent = sub;
 }
 
 function settle() {
@@ -580,11 +711,12 @@ async function press() {
     await api.cancel();
     return;
   }
-  if (!syncTarget()) { toast("Type a number for the target, like 25.", true); $("target").focus(); return; }
+  if (S.mode === "compress" && !syncTarget()) { toast("Type a number for the target, like 25.", true); $("target").focus(); return; }
   unlockSound();
   const r = await api.start(readSettings());
   if (!r || r.error) { toast((r && r.error) || "Couldn't start.", true); return; }
   S.prog = {}; S.disp = {}; S.est = {};
+  S.runMode = S.mode;
   r.jobs.forEach((j) => { upsert(j); delete S.doneAt[j.id]; });
   S.running = true;
   S.runTotal = r.jobs.length;
@@ -1455,6 +1587,7 @@ function wireGif() {
 
 const TOUR = [
   { t: "Welcome to Condenser", x: "It shrinks videos, photos and music so they fit anywhere you need to send them. This tour takes about 30 seconds." },
+  { sel: ["#modes"], t: "Four jobs in one", x: "Compress shrinks files. Convert changes the format, like a video to MP3. Fix turns, mirrors and crops. Clean takes out hidden info like GPS location. The big button does whatever tab is picked." },
   { sel: [".grp.target"], t: "Pick a size limit", x: "Type a size, or tap a preset like Discord or Email. Switch between KB, MB and GB with the unit button. Off just makes files smaller." },
   { sel: ["#level", "#speed"], t: "Pressure and speed", x: "Pressure trades size for quality. Instant uses your graphics chip and finishes in seconds; small targets get two careful passes so they stay sharp. Best quality takes longer." },
   { sel: [".col.waiting"], t: "Load the belt", x: "Drop files or whole folders on the window, even while it's pressing: they join the queue. Click a video to trim it or preview the quality first." },
@@ -1508,6 +1641,7 @@ function startTour() {
   hideTip();
   T.on = true; T.ret = document.activeElement;
   $("tour").hidden = false;
+  if (S.mode !== "compress") setMode("compress");
   showTourStep(0);
 }
 function endTour() {
@@ -1562,12 +1696,21 @@ const TIPS = {
   "#res": "Auto lowers the resolution only when that's needed to hit the target.",
   "#imgfmt": "Auto keeps photos as JPEG and screenshots as PNG. WebP and AVIF are smaller, but not every app opens them.",
   ".switch:has(#fps)": "60 fps video takes a lot of space. Capping at 30 saves plenty and still looks smooth.",
-  "#outdir": "Where pressed files go. Normally right next to the originals.",
+  "#outdir": "Where new files go. Normally right next to the originals.",
+  "#tab-compress": "Shrink videos, photos, songs and PDFs to a size limit",
+  "#tab-convert": "Change the format: MOV to MP4, a video to MP3, HEIC to JPG, WAV to MP3",
+  "#tab-fix": "Turn sideways videos and photos, mirror them, or crop them for TikTok, Instagram or YouTube",
+  "#tab-clean": "Take out hidden info like GPS location and camera details before you post",
+  "#convVideo": "MP4 plays everywhere. The last three keep only the sound.",
+  '[data-crop="9:16"]': "Tall, for TikTok, Shorts, Reels and stories",
+  '[data-crop="4:5"]': "Portrait, the tallest Instagram feed post",
+  '[data-crop="1:1"]': "Square",
+  '[data-crop="16:9"]': "Wide, for YouTube and TVs",
   "#add": "Add files to the belt (Ctrl+O). Works while pressing too: they join the queue.",
   "#addFolder": "Add every video, photo and song in a folder. You can also drop folders on the window.",
   "#share": "Send files to phones and computers on your Wi-Fi, by code",
   "#clear": "Empty the belt. Your files stay where they are.",
-  "#go": "Press everything waiting on the belt",
+  "#go": "Run everything waiting on the belt through the picked tab",
   "#settingsBtn": "Settings: themes, sounds, explainers, the right-click menu and updates",
   "#wifiToggle": "Make a 6-digit code that lets devices on this Wi-Fi see these files",
   "#recvAll": "Download every file into your Received folder",
@@ -1659,7 +1802,9 @@ const H = {
     $("overall").firstElementChild.style.width = e.cancelled ? $("overall").firstElementChild.style.width : "100%";
     setTimeout(() => $("overall").classList.remove("on"), 1400);
     let msg = e.cancelled ? "Stopped." : "Done.";
-    if (e.done) msg += ` ${e.done} file${e.done > 1 ? "s" : ""} pressed, ${fmt(e.before - e.after)} saved (${pct(e.before, e.after)}%).`;
+    const mm = MODE[e.mode] || MODE.compress;
+    if (e.done && e.mode && e.mode !== "compress") msg += ` ${e.done} file${e.done > 1 ? "s" : ""} ${mm.done}.`;
+    else if (e.done) msg += ` ${e.done} file${e.done > 1 ? "s" : ""} pressed, ${fmt(e.before - e.after)} saved (${pct(e.before, e.after)}%).`;
     if (e.failed) msg += ` ${e.failed} failed, see the Done column.`;
     toast(msg, !!e.failed && !e.done, 6000);
     if (!e.cancelled && e.done) playComplete();
@@ -1717,7 +1862,7 @@ function wire() {
     syncTarget(); renderStage(); saveSoon();
   });
   $("unit").addEventListener("change", () => { syncTarget(); renderStage(); saveSoon(); });
-  document.querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => {
+  document.querySelectorAll("#sizeChips .chip").forEach((c) => c.addEventListener("click", () => {
     $("target").value = c.dataset.mb;
     if (c.dataset.mb) setUnit("MB");
     syncTarget(); renderStage(); saveSoon();
@@ -1733,6 +1878,36 @@ function wire() {
   arrows("level", ["Light", "Balanced", "Maximum"], setLevel);
   arrows("speed", ["instant", "best"], setSpeed);
   for (const id of ["codec", "res", "imgfmt", "fps"]) $(id).addEventListener("change", saveSoon);
+
+  // tabs, and the settings of Convert, Fix and Clean
+  const order = ["compress", "convert", "fix", "clean"];
+  document.querySelectorAll("#modes [role=tab]").forEach((t) => t.addEventListener("click", () => { setMode(t.dataset.m); saveSoon(); }));
+  $("modes").addEventListener("keydown", (e) => {
+    const i = order.indexOf(S.mode);
+    const n = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: order.length - 1 }[e.key];
+    if (n === undefined) return;
+    e.preventDefault();
+    setMode(order[(n + order.length) % order.length], true);
+    saveSoon();
+  });
+  const pick = (id, apply) => {
+    const btns = [...document.querySelectorAll(`#${id} [role="radio"]`)];
+    const val = (b) => b.dataset.v ?? b.dataset.crop;
+    const choose = (b) => { apply(val(b)); paintModes(); renderStage(); saveSoon(); };
+    btns.forEach((b) => b.addEventListener("click", () => choose(b)));
+    $(id).addEventListener("keydown", (e) => {
+      const i = btns.findIndex((b) => b.getAttribute("aria-checked") === "true");
+      const n = e.key === "ArrowRight" ? i + 1 : e.key === "ArrowLeft" ? i - 1 : -9;
+      if (n >= 0 && n < btns.length) { e.preventDefault(); choose(btns[n]); btns[n].focus(); }
+    });
+  };
+  pick("convPhoto", (v) => { S.conv.photo = v; });
+  pick("convAudio", (v) => { S.conv.audio = v; });
+  pick("fixTurn", (v) => { S.fix.rotate = Number(v); });
+  pick("cropChips", (v) => { S.fix.crop = v; });
+  pick("cleanWhat", (v) => { S.clean = v; });
+  $("convVideo").addEventListener("change", () => { S.conv.video = $("convVideo").value; paintNotes(); renderStage(); saveSoon(); });
+  $("fixFlip").addEventListener("change", () => { S.fix.flip = $("fixFlip").checked; paintNotes(); renderStage(); saveSoon(); });
   $("outdir").onclick = async () => setOutDir(await api.choose_out_dir());
   $("outreset").onclick = async () => setOutDir(await api.reset_out_dir());
 
@@ -1889,6 +2064,11 @@ async function init() {
   $("res").value = s.max_res === "auto" ? "auto" : s.max_res ? String(s.max_res) : "";
   $("imgfmt").value = s.img_format || "auto";
   $("fps").checked = !!s.fps_cap;
+  S.conv = { video: s.conv_video || "mp4", photo: s.conv_photo || "jpg", audio: s.conv_audio || "mp3" };
+  S.fix = { rotate: Number(s.fix_rotate) || 0, flip: !!s.fix_flip, crop: s.fix_crop || "" };
+  S.clean = s.clean_what || "all";
+  paintModes();
+  setMode(s.mode || "compress");
   setOutDir(s.out_dir);
   syncTarget();
   S.jobs = st.jobs;
@@ -1921,6 +2101,8 @@ wireTour();
 wireTips();
 setLevel("Balanced");
 setSpeed("instant");
+paintModes();
+setMode("compress");
 renderStage();
 if (window.pywebview && window.pywebview.api) init();
 else window.addEventListener("pywebviewready", init);

@@ -2,6 +2,17 @@
 
 Shrinks videos, photos, audio and other files to fit a target size (in KB, MB or GB), and shares them with a 6-digit code, AirDrop or Google Drive.
 
+## Four jobs, one press
+
+Pick a tab above the settings and the big button does that job:
+
+- **Compress**: shrink videos, photos, songs and PDFs to a size limit.
+- **Convert**: change the format at the same quality. MOV, MKV or WebM to MP4 (and back), a video's sound to MP3, M4A or WAV, photos to JPG, PNG or WebP (iPhone HEIC included), songs to MP3, M4A, WAV or FLAC.
+- **Fix**: turn sideways videos and photos, mirror them, or crop them to 9:16 (TikTok, Shorts, Reels), 1:1, 4:5 (Instagram) or 16:9 (YouTube).
+- **Clean**: take out hidden info before you post: GPS location, camera model, dates, names and edit history, or just the location. Photos, videos, songs and PDFs. The picture and sound aren't re-encoded, so nothing is lost.
+
+Done a file already? Drop it in again to give it another job.
+
 **Download:** https://github.com/epic007ok/condenser/releases/latest
 
 ## Get it on Windows

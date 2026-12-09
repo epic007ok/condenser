@@ -112,6 +112,14 @@ THEME_CHROME = {
 }
 THEMES = tuple(THEME_CHROME)
 IMG_FORMATS = ("auto", "webp", "avif")
+# what the press does: the tabs above the settings
+MODES = ("compress", "convert", "fix", "clean")
+CONVERT_VIDEO = ("mp4", "mov", "mkv", "webm", "mp3", "m4a", "wav")   # the last three keep only the sound
+CONVERT_AUDIO = ("mp3", "m4a", "wav", "flac")
+CONVERT_PHOTO = ("jpg", "png", "webp")
+FIX_ROTATE = (0, 90, 180, 270)            # degrees clockwise
+FIX_CROP = ("", "9:16", "1:1", "4:5", "16:9")
+CLEAN_WHAT = ("all", "location")
 LEVEL_HELP = {
     "Light": "Best quality, smaller savings",
     "Balanced": "Good quality, big savings",
@@ -241,6 +249,14 @@ class Options:
     out_dir: str | None
     speed: str = "instant"
     img_format: str = "auto"
+    mode: str = "compress"
+    conv_video: str = "mp4"
+    conv_audio: str = "mp3"
+    conv_photo: str = "jpg"
+    fix_rotate: int = 0
+    fix_flip: bool = False
+    fix_crop: str = ""
+    clean_what: str = "all"
 
 
 @dataclass
@@ -255,6 +271,7 @@ class Job:
     message: str = ""
     trim: tuple | None = None   # (start, end) in seconds: press only that part of a video or song
     dest: str | None = None     # where the result goes when Save to is "next to originals" (pasted pictures)
+    action: str = ""            # what was done, for Convert/Fix/Clean ("Now MP3", "Turned 90°")
 
 
 class Cancelled(Exception):
@@ -472,6 +489,12 @@ class Engine:
         if job.kind not in ("File", "PDF") and not self.ffmpeg \
                 and not (job.kind == "Image" and HAS_PIL):
             raise RuntimeError("ffmpeg is not installed")
+        if opts.mode == "convert":
+            return self._convert(job, opts, report)
+        if opts.mode == "fix":
+            return self._fix(job, opts, report)
+        if opts.mode == "clean":
+            return self._clean(job, opts, report)
         if job.kind == "Video":
             return self._video(job, opts, report)
         if job.kind == "Audio":
@@ -1161,6 +1184,429 @@ class Engine:
         return True
 
     # -- everything else
+
+    # -- convert, fix and clean
+
+    def _media(self, job, need_video=True):
+        """Probe a video or song: (video stream or None, audio streams, duration, start, length, cut)."""
+        info = self.probe(job.path)
+        streams = info.get("streams", [])
+        vids = [s for s in streams if s.get("codec_type") == "video"
+                and not s.get("disposition", {}).get("attached_pic")]
+        if need_video and not vids:
+            raise RuntimeError("No video track found")
+        v = vids[0] if vids else None
+        auds = [s for s in streams if s.get("codec_type") == "audio"]
+        duration = to_float(info.get("format", {}).get("duration")) or to_float((v or {}).get("duration"))
+        start, length, cut = self._span(job, duration)
+        return v, auds, duration, start, length, cut
+
+    @staticmethod
+    def _turned(v):
+        """Is this video stored sideways, with a flag telling players to turn it (phone footage)?"""
+        rot = 0
+        for sd in v.get("side_data_list") or []:
+            if "rotation" in sd:
+                rot = int(to_float(sd.get("rotation")))
+        rot = rot or int(to_float((v.get("tags") or {}).get("rotate")))
+        return abs(rot) % 180 == 90
+
+    @staticmethod
+    def _crop_box(w, h, ratio, even=False):
+        """Centred (x, y, width, height) of the largest `ratio` ("9:16") box inside w x h."""
+        a, b = (int(x) for x in ratio.split(":"))
+        if w * b > h * a:
+            cw, ch = h * a / b, h
+        else:
+            cw, ch = w, w * b / a
+        cw, ch = int(round(cw)), int(round(ch))
+        if even:
+            cw, ch = cw // 2 * 2, ch // 2 * 2
+        return (w - cw) // 2, (h - ch) // 2, cw, ch
+
+    def _convert(self, job, opts, report):
+        ext = os.path.splitext(job.path)[1].lower().lstrip(".")
+        ext = "jpg" if ext in ("jpeg", "jfif") else ext
+        if job.kind == "Image":
+            fmt = opts.conv_photo
+            if ext == fmt:
+                raise Skip(f"It's already {fmt.upper()}")
+            job.action = f"Now {fmt.upper()}"
+            return self._photo_out(job, opts, fmt, report, "", quality=93)
+        if job.kind == "Video":
+            fmt = opts.conv_video
+            if fmt in ("mp3", "m4a", "wav"):
+                job.action = f"Sound as {fmt.upper()}"
+                return self._sound_out(job, opts, fmt, report)
+            job.action = f"Now {'WebM' if fmt == 'webm' else fmt.upper()}"
+            return self._video_as(job, opts, fmt, ext, report)
+        if job.kind == "Audio":
+            fmt = opts.conv_audio
+            if ext == fmt:
+                raise Skip(f"It's already {fmt.upper()}")
+            job.action = f"Now {fmt.upper()}"
+            return self._sound_out(job, opts, fmt, report)
+        raise Skip("Convert works on videos, photos and songs")
+
+    # what each container takes as it is; anything else is re-encoded (None: anything)
+    KEEP_VIDEO = {"mp4": {"h264"}, "mov": {"h264", "hevc", "prores", "mjpeg"}, "webm": {"vp8", "vp9", "av1"}, "mkv": None}
+    KEEP_AUDIO = {"mp4": {"aac", "mp3"}, "mov": {"aac", "mp3", "alac", "pcm_s16le", "pcm_s24le"},
+                  "webm": {"opus", "vorbis"}, "mkv": None}
+
+    def _video_as(self, job, opts, fmt, ext, report):
+        v, auds, _, start, length, cut = self._media(job)
+        vc = v.get("codec_name")
+        keep_v = self.KEEP_VIDEO[fmt] is None or vc in self.KEEP_VIDEO[fmt]
+        keep_a = self.KEEP_AUDIO[fmt] is None or {a.get("codec_name") for a in auds} <= self.KEEP_AUDIO[fmt]
+        if ext == fmt and keep_v and keep_a and not cut:
+            raise Skip(f"It's already {'WebM' if fmt == 'webm' else fmt.upper()}")
+        if fmt == "webm" and not keep_v and not self.has_encoder("libvpx-vp9"):
+            raise RuntimeError("This copy of ffmpeg can't make WebM videos")
+        out = self.out_path(job, opts, "." + fmt, suffix="")
+        args = [*self._src(job.path, start, length, cut), "-map", "0:v:0", "-map", "0:a?"]
+        if fmt == "mkv":
+            args += ["-map", "0:s?", "-c:s", "copy"]
+        if keep_v and not cut:   # just a new box around the same picture: instant and lossless
+            args += ["-c:v", "copy"]
+            if vc == "hevc" and fmt in ("mp4", "mov"):
+                args += ["-tag:v", "hvc1"]
+        elif fmt == "webm":
+            args += ["-c:v", "libvpx-vp9", "-crf", "31", "-b:v", "0", "-deadline", "realtime",
+                     "-cpu-used", "8", "-row-mt", "1", "-tile-columns", "2", "-pix_fmt", "yuv420p"]
+        else:
+            args += ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-crf", "19",
+                     "-preset", "fast", "-pix_fmt", "yuv420p"]
+        if auds:
+            if keep_a and not cut:
+                args += ["-c:a", "copy"]
+            elif fmt == "webm":
+                args += ["-c:a", "libopus", "-b:a", "160k", "-ac", "2"]
+            else:
+                args += ["-c:a", "aac", "-b:a", "192k"]
+        if fmt in ("mp4", "mov"):
+            args += ["-movflags", "+faststart"]
+        self.run_ffmpeg([*args, "-map_metadata", "0", out], length, report)
+        return out
+
+    def _sound_out(self, job, opts, fmt, report):
+        """Save the sound of a video or song as MP3, M4A, WAV or FLAC."""
+        _, auds, _, start, length, cut = self._media(job, need_video=False)
+        if not auds:
+            raise RuntimeError("This video has no sound" if job.kind == "Video" else "No audio track found")
+        a = auds[0]
+        ac, ch = a.get("codec_name"), a.get("channels") or 2
+        out = self.out_path(job, opts, "." + fmt, suffix="")
+        args = [*self._src(job.path, start, length, cut), "-map", "0:a:0", "-vn", "-sn", "-dn"]
+        if fmt == "mp3":
+            args += (["-c:a", "copy"] if ac == "mp3" and not cut else
+                     ["-c:a", "libmp3lame", "-q:a", "2", *(["-ac", "2"] if ch > 2 else [])])
+            args += ["-id3v2_version", "3"]
+        elif fmt == "m4a":
+            args += ["-c:a", "copy"] if ac == "aac" and not cut else ["-c:a", "aac", "-b:a", "256k"]
+            args += ["-movflags", "+faststart"]
+        elif fmt == "wav":
+            args += ["-c:a", "pcm_s16le"]
+        else:
+            args += ["-c:a", "flac"]
+        self.run_ffmpeg([*args, "-map_metadata", "0", out], length, report)
+        return out
+
+    def _photo_out(self, job, opts, fmt, report, suffix, change=None, quality=93, exif_mode="keep"):
+        """Save a picture as JPG, PNG or WebP, upright, after an optional change (turn, crop).
+        exif_mode: keep the camera info, drop only its location, or drop it all."""
+        if not HAS_PIL:
+            raise RuntimeError("Pictures need Pillow (pip install pillow)")
+        src_ext = os.path.splitext(job.path)[1].lower()
+        with Image.open(job.path) as src:
+            if getattr(src, "n_frames", 1) > 1:
+                raise Skip("Moving pictures are left as they are")
+            exif = src.getexif()
+            icc = src.info.get("icc_profile")
+            im = ImageOps.exif_transpose(src)
+            im.load()
+        report(0.3, None)
+        if change:
+            im = change(im)
+        report(0.6, None)
+        if exif_mode == "none":
+            exif = Image.Exif()
+        elif exif_mode == "location" and 0x8825 in exif:
+            exif.get_ifd(0x8825)
+            del exif[0x8825]
+        if 0x0112 in exif:
+            exif[0x0112] = 1   # the picture itself is upright now
+        kw = {"exif": exif.tobytes()} if len(exif) else {}
+        if icc:
+            kw["icc_profile"] = icc
+        alpha = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
+        out = self.out_path(job, opts, "." + fmt, suffix=suffix)
+        if fmt == "jpg":
+            if alpha:
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                im = bg
+            im.convert("RGB").save(out, "JPEG", quality=quality, optimize=True, **kw)
+        elif fmt == "png":
+            if im.mode not in ("RGB", "RGBA", "L", "LA", "P", "I;16"):
+                im = im.convert("RGBA" if alpha else "RGB")
+            im.save(out, "PNG", compress_level=6, **kw)
+        else:
+            lossless = src_ext in (".png", ".bmp", ".gif", ".tif", ".tiff")
+            im.convert("RGBA" if alpha else "RGB").save(
+                out, "WEBP", quality=quality, lossless=lossless, method=4, **kw)
+        report(1.0, None)
+        return out
+
+    def _fix(self, job, opts, report):
+        r, flip, crop = opts.fix_rotate, opts.fix_flip, opts.fix_crop
+        job.action = " · ".join(x for x in (
+            f"Turned {r}°" if r in (90, 270) else ("Upside down" if r == 180 else ""),
+            "Mirrored" if flip else "", f"Cropped {crop}" if crop else "") if x)
+        if job.kind == "Image":
+            ext = os.path.splitext(job.path)[1].lower().lstrip(".")
+            fmt = ext if ext in ("png", "webp") else "jpg"
+
+            def change(im):
+                if r:
+                    im = im.transpose({90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180,
+                                       270: Image.Transpose.ROTATE_90}[r])
+                if flip:
+                    im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                if crop:
+                    x, y, cw, ch = self._crop_box(im.width, im.height, crop)
+                    im = im.crop((x, y, x + cw, y + ch))
+                return im
+            return self._photo_out(job, opts, fmt, report, "_fixed", change, quality=95)
+        if job.kind != "Video":
+            raise Skip("Fix works on videos and photos")
+        v, auds, _, start, length, cut = self._media(job)
+        w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+        if self._turned(v):
+            w, h = h, w          # ffmpeg turns it upright before our filters run
+        vf = []
+        if r == 90:
+            vf.append("transpose=clock")
+        elif r == 270:
+            vf.append("transpose=cclock")
+        elif r == 180:
+            vf.append("hflip,vflip")
+        if r in (90, 270):
+            w, h = h, w
+        if flip:
+            vf.append("hflip")
+        if crop and w and h:
+            x, y, cw, ch = self._crop_box(w, h, crop, even=True)
+            vf.append(f"crop={cw}:{ch}:{x}:{y}")
+        vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        out = self.out_path(job, opts, ".mp4", suffix="_fixed")
+        keep_a = {a.get("codec_name") for a in auds} <= {"aac", "mp3"} and not cut
+        self.run_ffmpeg([*self._src(job.path, start, length, cut), "-map", "0:v:0", "-map", "0:a?",
+                         "-vf", ",".join(vf), "-c:v", "libx264", "-crf", "18", "-preset", "fast",
+                         "-pix_fmt", "yuv420p", *(["-c:a", "copy"] if keep_a else ["-c:a", "aac", "-b:a", "192k"]),
+                         "-map_metadata", "0", "-movflags", "+faststart", out], length, report)
+        return out
+
+    def _clean(self, job, opts, report):
+        loc = opts.clean_what == "location"
+        ext = os.path.splitext(job.path)[1].lower()
+        job.action = "Location removed" if loc else "Hidden info removed"
+        if job.kind == "Image":
+            if ext in (".jpg", ".jpeg", ".jfif"):
+                return self._clean_jpeg(job, opts, loc, report)
+            if ext == ".png":
+                return self._clean_png(job, opts, loc, report)
+            if ext == ".webp":
+                return self._clean_webp(job, opts, loc, report)
+            if ext in (".heic", ".heif", ".tif", ".tiff", ".avif"):
+                job.action += ", saved as JPG"
+                return self._photo_out(job, opts, "jpg", report, "_clean", quality=95,
+                                       exif_mode="location" if loc else "none")
+            raise Skip("This kind of picture holds no hidden info")
+        if job.kind in ("Video", "Audio"):
+            return self._clean_media(job, opts, loc, ext, report)
+        if job.kind == "PDF":
+            if loc:
+                raise Skip("PDFs don't hold a location")
+            if not HAS_PDF:
+                raise RuntimeError("Cleaning PDFs needs pikepdf")
+            try:
+                with pikepdf.open(job.path) as pdf:
+                    had = "/Info" in pdf.trailer or "/Metadata" in pdf.Root
+                    if not had:
+                        raise Skip("No hidden info found")
+                    if "/Info" in pdf.trailer:
+                        del pdf.trailer["/Info"]
+                    if "/Metadata" in pdf.Root:
+                        del pdf.Root["/Metadata"]
+                    out = self.out_path(job, opts, ".pdf", suffix="_clean")
+                    pdf.save(out)
+            except pikepdf.PasswordError:
+                raise Skip("This PDF is locked with a password") from None
+            report(1.0, None)
+            return out
+        raise Skip("Clean works on photos, videos, songs and PDFs")
+
+    @staticmethod
+    def _exif_body(raw, loc, orientation_only=False):
+        """A new Exif block (with its "Exif\\0\\0" header) from `raw`: without the location,
+        or with nothing but which way up the picture goes. None when nothing should stay."""
+        ex = Image.Exif()
+        ex.load(raw if raw.startswith(b"Exif\x00\x00") else b"Exif\x00\x00" + raw)
+        if orientation_only:
+            o = ex.get(0x0112, 1)
+            if o in (None, 1):
+                return None
+            ex = Image.Exif()
+            ex[0x0112] = o
+        elif 0x8825 in ex:
+            ex.get_ifd(0x8825)
+            del ex[0x8825]
+        data = ex.tobytes()
+        return data if data.startswith(b"Exif") else b"Exif\x00\x00" + data
+
+    @staticmethod
+    def _has_gps(raw):
+        try:
+            ex = Image.Exif()
+            ex.load(raw if raw.startswith(b"Exif\x00\x00") else b"Exif\x00\x00" + raw)
+            return 0x8825 in ex
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _clean_done(self, job, opts, ext, data, report):
+        out = self.out_path(job, opts, ext, suffix="_clean")
+        with open(out, "wb") as f:
+            f.write(data)
+        report(1.0, None)
+        return out
+
+    def _clean_jpeg(self, job, opts, loc, report):
+        """Take the hidden blocks out of a JPEG without touching the picture itself."""
+        with open(job.path, "rb") as f:
+            data = f.read()
+        if data[:2] != b"\xff\xd8":
+            raise RuntimeError("This isn't really a JPEG file")
+        parts, i, found = [b"\xff\xd8"], 2, False
+        while i + 4 <= len(data):
+            if data[i] != 0xFF:
+                raise RuntimeError("This JPEG looks damaged")
+            m = data[i + 1]
+            if m == 0xFF:
+                i += 1
+                continue
+            if m == 0xDA:                           # the picture starts: keep the rest as it is
+                break
+            if 0xD0 <= m <= 0xD7 or m == 0x01:
+                parts.append(data[i:i + 2])
+                i += 2
+                continue
+            n = int.from_bytes(data[i + 2:i + 4], "big")
+            seg, body = data[i:i + 2 + n], data[i + 4:i + 2 + n]
+            i += 2 + n
+            if m == 0xE1 and body.startswith(b"Exif\x00\x00"):
+                if loc and not self._has_gps(body):
+                    parts.append(seg)
+                    continue
+                new = self._exif_body(body, loc, orientation_only=not loc)
+                found = True
+                if new:
+                    parts.append(b"\xff\xe1" + (len(new) + 2).to_bytes(2, "big") + new)
+            elif m in (0xE1, 0xED):                 # XMP and IPTC: names, places, edit history
+                found = True
+            elif not loc and (m == 0xFE or 0xE3 <= m <= 0xED or m == 0xEF):   # comments, maker blocks
+                found = True
+            else:
+                parts.append(seg)                   # JFIF, colour profile, Adobe colour, tables
+        if not found:
+            raise Skip("No location found" if loc else "No hidden info found")
+        parts.append(data[i:])
+        return self._clean_done(job, opts, ".jpg" if job.path.lower().endswith(".jpg") else
+                                os.path.splitext(job.path)[1].lower(), b"".join(parts), report)
+
+    def _clean_png(self, job, opts, loc, report):
+        import zlib
+        with open(job.path, "rb") as f:
+            data = f.read()
+        if data[:8] != b"\x89PNG\r\n\x1a\n":
+            raise RuntimeError("This isn't really a PNG file")
+        parts, i, found = [data[:8]], 8, False
+        while i + 8 <= len(data):
+            n = int.from_bytes(data[i:i + 4], "big")
+            kind = data[i + 4:i + 8]
+            chunk, body = data[i:i + 12 + n], data[i + 8:i + 8 + n]
+            i += 12 + n
+            if kind == b"eXIf":
+                if loc and not self._has_gps(body):
+                    parts.append(chunk)
+                    continue
+                found = True
+                if loc:
+                    new = self._exif_body(body, True)[6:]
+                    parts.append(len(new).to_bytes(4, "big") + b"eXIf" + new
+                                 + zlib.crc32(b"eXIf" + new).to_bytes(4, "big"))
+            elif kind in (b"tEXt", b"zTXt", b"iTXt", b"tIME") and (
+                    not loc or body.startswith(b"XML:com.adobe.xmp")):
+                found = True
+            else:
+                parts.append(chunk)
+            if kind == b"IEND":
+                break
+        if not found:
+            raise Skip("No location found" if loc else "No hidden info found")
+        return self._clean_done(job, opts, ".png", b"".join(parts), report)
+
+    def _clean_webp(self, job, opts, loc, report):
+        with open(job.path, "rb") as f:
+            data = f.read()
+        if data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+            raise RuntimeError("This isn't really a WebP file")
+        chunks, i, found = [], 12, False
+        while i + 8 <= len(data):
+            kind, n = data[i:i + 4], int.from_bytes(data[i + 4:i + 8], "little")
+            body = data[i + 8:i + 8 + n]
+            i += 8 + n + (n & 1)
+            if kind == b"EXIF":
+                if loc and not self._has_gps(body):
+                    chunks.append([kind, body])
+                    continue
+                found = True
+                if loc:
+                    chunks.append([kind, self._exif_body(body, True)[6:]])
+            elif kind == b"XMP ":
+                found = True
+            else:
+                chunks.append([kind, body])
+        if not found:
+            raise Skip("No location found" if loc else "No hidden info found")
+        kinds = {k for k, _ in chunks}
+        out = b""
+        for kind, body in chunks:
+            if kind == b"VP8X":   # the header's flags say which extra blocks follow
+                flags = body[0] & ~0x0C | (0x08 if b"EXIF" in kinds else 0) | (0x04 if b"XMP " in kinds else 0)
+                body = bytes([flags]) + body[1:]
+            out += kind + len(body).to_bytes(4, "little") + body + (b"\x00" if len(body) & 1 else b"")
+        return self._clean_done(job, opts, ".webp", b"RIFF" + (len(out) + 4).to_bytes(4, "little") + b"WEBP" + out,
+                                report)
+
+    def _clean_media(self, job, opts, loc, ext, report):
+        """Copy a video or song into a new file without its hidden tags. The picture and
+        sound are copied as they are, so nothing is lost and it takes seconds."""
+        duration = to_float(self.probe(job.path).get("format", {}).get("duration"))
+        maps = ["-map", "0:v?", "-map", "0:a?"]
+        if job.kind == "Audio" and not loc:
+            maps = ["-map", "0:a"]           # the cover picture goes too
+        if ext in (".mkv", ".webm", ".mka"):
+            maps += ["-map", "0:s?"]
+        if loc:
+            meta = ["-map_metadata", "0", "-metadata", "location=", "-metadata", "location-eng=",
+                    "-metadata", "com.apple.quicktime.location.ISO6709="]
+        else:
+            meta = ["-map_metadata", "-1", "-map_metadata:s:v", "-1", "-map_metadata:s:a", "-1",
+                    "-map_chapters", "-1", "-fflags", "+bitexact"]
+        out = self.out_path(job, opts, ext, suffix="_clean")
+        self.run_ffmpeg(["-i", job.path, *maps, "-c", "copy", *meta, out], duration, report)
+        return out
 
     def _zip(self, job, opts, report):
         out = self.out_path(job, opts, ".zip", keep_ext=True)
@@ -1875,6 +2321,8 @@ DEFAULT_SETTINGS = {
     "speed": "instant", "img_format": "auto", "fps_cap": False, "out_dir": None, "receive_dir": None, "auto_add": False,
     "target_unit": "MB", "prefs": dict(PREF_DEFAULTS),
     "stats": {"saved": 0, "files": 0},   # all-time space saved, shown on the main screen
+    "mode": "compress", "conv_video": "mp4", "conv_audio": "mp3", "conv_photo": "jpg",
+    "fix_rotate": 0, "fix_flip": False, "fix_crop": "", "clean_what": "all",
 }
 
 
@@ -1907,6 +2355,26 @@ def clean_prefs(raw, base=None):
     return out
 
 
+MODE_KEYS = {"mode": MODES, "conv_video": CONVERT_VIDEO, "conv_audio": CONVERT_AUDIO,
+             "conv_photo": CONVERT_PHOTO, "fix_rotate": FIX_ROTATE, "fix_flip": (False, True),
+             "fix_crop": FIX_CROP, "clean_what": CLEAN_WHAT}
+
+
+def mode_options(raw):
+    """The tab settings (Convert, Fix, Clean) from the page or a settings file, with sane values."""
+    raw = raw if isinstance(raw, dict) else {}
+    out = {}
+    for k, ok in MODE_KEYS.items():
+        v = raw.get(k)
+        if k == "fix_rotate" and isinstance(v, (int, float, str)) and str(v).lstrip("-").isdigit():
+            v = int(v) % 360
+        if k == "fix_flip":
+            out[k] = v if isinstance(v, bool) else False
+        else:
+            out[k] = v if v in ok and not isinstance(v, bool) else DEFAULT_SETTINGS[k]
+    return out
+
+
 def load_settings():
     s = dict(DEFAULT_SETTINGS)
     try:
@@ -1936,6 +2404,7 @@ def load_settings():
     if s["target_unit"] not in UNITS:
         s["target_unit"] = "MB"
     s["prefs"] = clean_prefs(s.get("prefs"))
+    s.update(mode_options(s))
     st = s.get("stats") if isinstance(s.get("stats"), dict) else {}
     s["stats"] = {k: max(0, int(st[k])) if isinstance(st.get(k), (int, float)) else 0 for k in ("saved", "files")}
     return s
@@ -2412,7 +2881,7 @@ def job_dict(job):
     return {"id": job.iid, "name": os.path.basename(job.path), "path": job.path,
             "kind": job.kind, "size": job.size, "state": job.state,
             "new_size": job.new_size, "out_path": job.out_path, "message": job.message,
-            "trim": list(job.trim) if job.trim else None}
+            "trim": list(job.trim) if job.trim else None, "action": job.action}
 
 
 def data_url(jpeg):
@@ -2509,6 +2978,8 @@ class Api:
                 self._settings[k] = v
             elif k == "target_unit" and v in UNITS:
                 self._settings[k] = v
+            elif k in MODE_KEYS:
+                self._settings[k] = mode_options({k: v})[k]
             elif k == "prefs":
                 self._settings["prefs"] = clean_prefs(v, self._settings.get("prefs"))
                 self._engine.suffix = self._settings["prefs"]["suffix"]
@@ -2529,7 +3000,8 @@ class Api:
     def add_paths(self, paths):
         """Put files (and everything pressable inside folders) on the belt. Works during
         a press run too: new files join the queue and get pressed in the same run."""
-        known = {os.path.normcase(j.path) for j in self._jobs.values()}
+        # a file already waiting isn't added twice; a finished one can come back for another job
+        known = {os.path.normcase(j.path) for j in self._jobs.values() if j.state in ("queued", "working")}
         files, too_big, added = [], [], []
         for p in paths or []:
             p = os.path.abspath(p)
@@ -2863,7 +3335,8 @@ class Api:
             fps_cap=30 if opts.get("fps_cap") else None,
             target_mb=target, out_dir=out_dir,
             speed=opts.get("speed") if opts.get("speed") in SPEEDS else "instant",
-            img_format=opts.get("img_format") if opts.get("img_format") in IMG_FORMATS else "auto")
+            img_format=opts.get("img_format") if opts.get("img_format") in IMG_FORMATS else "auto",
+            **mode_options(opts))
 
     def start(self, opts):
         if self._running:
@@ -2872,12 +3345,14 @@ class Api:
         options = self._options(opts)
         if isinstance(options, str):
             return {"error": options}
+        if options.mode == "fix" and not (options.fix_rotate or options.fix_flip or options.fix_crop):
+            return {"error": "Pick a turn, a mirror or a crop first."}
         todo = [j for j in self._jobs.values() if j.state in ("queued", "error", "cancelled")]
         if not todo:
-            return {"error": "Nothing to press. Add some files first." if not self._jobs
-                    else "Everything here is already pressed. Add more files."}
+            return {"error": "Nothing to do. Add some files first." if not self._jobs
+                    else "Everything here is done. Drop the same files in again to do something else with them."}
         for j in todo:
-            j.state, j.message, j.new_size, j.out_path = "queued", "", 0, ""
+            j.state, j.message, j.new_size, j.out_path, j.action = "queued", "", 0, "", ""
         self._running = True
         self._engine.cancel_event.clear()
         self._worker = threading.Thread(target=self._work, args=(todo, options), daemon=True)
@@ -2923,7 +3398,9 @@ class Api:
             try:
                 out = self._engine.condense(job, opts, report)
                 new = os.path.getsize(out)
-                if new >= job.size:
+                if opts.mode != "compress":
+                    job.state, job.out_path, job.new_size = "done", out, new
+                elif new >= job.size:
                     os.remove(out)
                     job.state, job.message = "skipped", "Already compact, original kept"
                 else:
@@ -2938,12 +3415,14 @@ class Api:
             except Exception as e:  # noqa: BLE001 - shown on the row
                 self._cleanup()
                 job.state, job.message = "error", str(e) or e.__class__.__name__
+            if job.state != "done":
+                job.action = ""
             self._emit("job", job=job_dict(job))
         with self._lock:
             self._running = False
         jobs = [j for j in jobs if j.iid in self._jobs]
         done = [j for j in jobs if j.state == "done"]
-        self._emit("finished", cancelled=self._engine.cancel_event.is_set(),
+        self._emit("finished", cancelled=self._engine.cancel_event.is_set(), mode=opts.mode,
                     done=len(done), failed=sum(j.state == "error" for j in jobs),
                     before=sum(j.size for j in done), after=sum(j.new_size for j in done))
 

@@ -32,6 +32,9 @@
   <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
   <symbol id="i-gif" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7.5 5v14M16.5 5v14M3 9.5h4.5M16.5 9.5H21M3 14.5h4.5M16.5 14.5H21"/></symbol>
   <symbol id="i-pdf" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M8.5 12.5h7M8.5 16h5"/></symbol>
+  <symbol id="i-convert" viewBox="0 0 24 24"><path d="M4 8h15M15.5 4.5 19 8l-3.5 3.5M20 16H5M8.5 12.5 5 16l3.5 3.5"/></symbol>
+  <symbol id="i-turn" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4v4.5H15"/></symbol>
+  <symbol id="i-clean" viewBox="0 0 24 24"><path d="M10 3.5l1.7 4.3L16 9.5l-4.3 1.7L10 15.5l-1.7-4.3L4 9.5l4.3-1.7z"/><path d="M17.5 13.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9z"/></symbol>
   <symbol id="i-paste" viewBox="0 0 24 24"><path d="M9 4H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2"/><rect x="9" y="2.5" width="6" height="3.5" rx="1"/></symbol>
 </svg>
 
@@ -42,6 +45,23 @@
       <button class="gearbtn" id="settingsBtn" aria-label="Settings" aria-haspopup="dialog"><svg class="i"><use href="#i-gear"/></svg></button>
     </div>
     <div class="rows">
+      <div class="modebar">
+        <div class="modetabs" role="tablist" aria-label="What the press does" id="modes">
+          <button role="tab" id="tab-compress" data-m="compress" aria-controls="pane-compress"><svg class="i"><use href="#i-press"/></svg>Compress</button>
+          <button role="tab" id="tab-convert" data-m="convert" aria-controls="pane-convert"><svg class="i"><use href="#i-convert"/></svg>Convert</button>
+          <button role="tab" id="tab-fix" data-m="fix" aria-controls="pane-fix"><svg class="i"><use href="#i-turn"/></svg>Fix</button>
+          <button role="tab" id="tab-clean" data-m="clean" aria-controls="pane-clean"><svg class="i"><use href="#i-clean"/></svg>Clean</button>
+        </div>
+        <div class="saveto">
+          <span class="label">Save to</span>
+          <div class="pathrow">
+            <button class="pathbtn" id="outdir" title="Choose where new files go"><span>Next to originals</span></button>
+            <button class="iconbtn" id="outreset" title="Save next to originals" aria-label="Save next to originals" hidden><svg class="i"><use href="#i-x"/></svg></button>
+          </div>
+        </div>
+      </div>
+      <div class="panes">
+      <div class="pane" id="pane-compress" role="tabpanel" aria-labelledby="tab-compress">
       <div class="row">
         <div class="grp target">
           <label class="label" for="target">Target size</label>
@@ -50,7 +70,7 @@
               <input id="target" inputmode="decimal" placeholder="Off" autocomplete="off" spellcheck="false" aria-label="Target size">
               <select id="unit" class="unit" aria-label="Target size unit"><option>KB</option><option selected>MB</option><option>GB</option></select>
             </div>
-            <div class="chips" role="group" aria-label="Common upload limits">
+            <div class="chips" id="sizeChips" role="group" aria-label="Common upload limits">
               <button class="chip" data-mb="10"><small>Discord</small>10</button>
               <button class="chip" data-mb="25"><small>Email</small>25</button>
               <button class="chip" data-mb="50"><small>Basic</small>50</button>
@@ -117,13 +137,92 @@
           <span class="label">Frame rate</span>
           <label class="switch"><input type="checkbox" id="fps"><span class="track"></span>Cap at 30 fps</label>
         </div>
-        <div class="grp grow">
-          <span class="label">Save to</span>
-          <div class="pathrow">
-            <button class="pathbtn" id="outdir" title="Choose where condensed files go"><span>Next to originals</span></button>
-            <button class="iconbtn" id="outreset" title="Save next to originals" aria-label="Save next to originals" hidden><svg class="i"><use href="#i-x"/></svg></button>
+      </div>
+      </div>
+
+      <div class="pane" id="pane-convert" role="tabpanel" aria-labelledby="tab-convert">
+      <div class="row">
+        <div class="grp">
+          <label class="label" for="convVideo">Videos to</label>
+          <div class="select">
+            <select id="convVideo">
+              <optgroup label="Video">
+                <option value="mp4">MP4 · plays anywhere</option>
+                <option value="mov">MOV · for Apple apps</option>
+                <option value="mkv">MKV · keeps every track</option>
+                <option value="webm">WebM · for websites</option>
+              </optgroup>
+              <optgroup label="Just the sound">
+                <option value="mp3">MP3 · just the sound</option>
+                <option value="m4a">M4A · just the sound</option>
+                <option value="wav">WAV · just the sound</option>
+              </optgroup>
+            </select>
+            <svg class="i"><use href="#i-down"/></svg>
           </div>
         </div>
+        <div class="grp">
+          <span class="label" id="convPhotoLabel">Photos to</span>
+          <div class="seg three" role="radiogroup" aria-labelledby="convPhotoLabel" id="convPhoto">
+            <button role="radio" data-v="jpg">JPG</button>
+            <button role="radio" data-v="png">PNG</button>
+            <button role="radio" data-v="webp">WebP</button>
+          </div>
+        </div>
+        <div class="grp">
+          <span class="label" id="convAudioLabel">Songs to</span>
+          <div class="seg four" role="radiogroup" aria-labelledby="convAudioLabel" id="convAudio">
+            <button role="radio" data-v="mp3">MP3</button>
+            <button role="radio" data-v="m4a">M4A</button>
+            <button role="radio" data-v="wav">WAV</button>
+            <button role="radio" data-v="flac">FLAC</button>
+          </div>
+        </div>
+        <p class="pane-note" id="convNote"></p>
+      </div>
+      </div>
+
+      <div class="pane" id="pane-fix" role="tabpanel" aria-labelledby="tab-fix">
+      <div class="row">
+        <div class="grp">
+          <span class="label" id="fixTurnLabel">Turn</span>
+          <div class="seg four" role="radiogroup" aria-labelledby="fixTurnLabel" id="fixTurn">
+            <button role="radio" data-v="0">None</button>
+            <button role="radio" data-v="270" aria-label="Turn left"><svg class="i flipx"><use href="#i-turn"/></svg>Left</button>
+            <button role="radio" data-v="90" aria-label="Turn right"><svg class="i"><use href="#i-turn"/></svg>Right</button>
+            <button role="radio" data-v="180">180°</button>
+          </div>
+        </div>
+        <div class="grp">
+          <span class="label">Mirror</span>
+          <label class="switch"><input type="checkbox" id="fixFlip"><span class="track"></span>Flip left to right</label>
+        </div>
+        <div class="grp">
+          <span class="label" id="fixCropLabel">Crop to</span>
+          <div class="chips" id="cropChips" role="radiogroup" aria-labelledby="fixCropLabel">
+            <button class="chip off" role="radio" data-crop="">Keep</button>
+            <button class="chip" role="radio" data-crop="9:16"><small>TikTok</small>9:16</button>
+            <button class="chip" role="radio" data-crop="1:1"><small>Square</small>1:1</button>
+            <button class="chip" role="radio" data-crop="4:5"><small>Insta</small>4:5</button>
+            <button class="chip" role="radio" data-crop="16:9"><small>YouTube</small>16:9</button>
+          </div>
+        </div>
+        <p class="pane-note" id="fixNote"></p>
+      </div>
+      </div>
+
+      <div class="pane" id="pane-clean" role="tabpanel" aria-labelledby="tab-clean">
+      <div class="row">
+        <div class="grp">
+          <span class="label" id="cleanLabel">Remove</span>
+          <div class="seg two" role="radiogroup" aria-labelledby="cleanLabel" id="cleanWhat">
+            <button role="radio" data-v="all">All hidden info</button>
+            <button role="radio" data-v="location">Location only</button>
+          </div>
+        </div>
+        <p class="pane-note" id="cleanNote"></p>
+      </div>
+      </div>
       </div>
     </div>
   </header>
